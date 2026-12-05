@@ -1,0 +1,15 @@
+# gerados pelo Flex e Bison
+lex.yy.c
+ruby2js.tab.c
+ruby2js.tab.h
+ruby2js.output
+
+# executável e saída
+ruby2js
+ruby2js.exe
+build/
+*.o
+
+# node e editor
+node_modules/
+.vscode/

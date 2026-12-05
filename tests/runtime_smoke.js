@@ -1,0 +1,88 @@
+// Teste de fumaça do ruby_runtime.js: node testes/runtime_smoke.js
+// Uma verificação por item do runtime e por variação do MAPA (Dias 1 a 6).
+'use strict';
+const assert = require('assert');
+const rt = require('../src/ruby_runtime.js');
+const { RbFloat, rbFloat, rbDividir, rbResto, rbToS, rbInspect, rbClasse, rbSimbolo, RbHash,
+  RbRange, rbFormat, rbIgual, rbVerdadeiro } = rt;
+
+let ok = 0;
+function t(nome, fn) {
+  try { const r = fn(); if (r && r.then) return r.then(() => { ok++; }, (e) => falha(nome, e)); ok++; }
+  catch (e) { falha(nome, e); }
+}
+function falha(nome, e) { console.error('FALHOU:', nome, '->', e.message); process.exitCode = 1; }
+const s = (x) => rbToS(x);
+
+// issue 3
+t('float imprime 200.0', () => assert.strictEqual(s(rbFloat(200)), '200.0'));
+t('divisão inteira arredonda para baixo', () => assert.strictEqual(rbDividir(-7, 2), -4));
+t('divisão por zero (int)', () => assert.throws(() => rbDividir(1, 0), /divided by 0/));
+t('float / 0 = Infinity', () => assert.strictEqual(s(rbDividir(rbFloat(1), 0)), 'Infinity'));
+t('resto com negativos', () => { assert.strictEqual(rbResto(-7, 3), 2); assert.strictEqual(rbResto(7, -3), -2); });
+t("'%.2f' % x", () => assert.strictEqual(rbResto('%.2f', 3.14159), '3.14'));
+
+// issue 5
+t('class', () => { assert.strictEqual(s(rbClasse(150)), 'Integer'); assert.strictEqual(s(rbClasse(rbFloat(150.75))), 'Float'); assert.strictEqual(s(rbClasse(null)), 'NilClass'); });
+t('inspect', () => { assert.strictEqual(rbInspect(['a', rbSimbolo('b'), null]), '["a", :b, nil]'); assert.strictEqual(rbInspect(RbHash.de([[rbSimbolo('a'), 1], ['k', 2]])), '{a: 1, "k" => 2}'); });
+
+// issue 6
+t('0 e "" são verdadeiros', () => { assert(rbVerdadeiro(0)); assert(rbVerdadeiro('')); assert(!rbVerdadeiro(null)); });
+t('igualdade', () => { assert(rbIgual(1, rbFloat(1))); assert(rbIgual([1, 2], [1, 2])); assert(!rbIgual(null, false)); });
+
+// issue 9
+t('hash com padrão e +=', () => { const h = new RbHash(0); rt.rbDefinirIndice(h, 'a', rt.rbIndice(h, 'a') + 1); assert.strictEqual(rt.rbIndice(h, 'a'), 1); });
+t('índice negativo e fora do limite', () => { assert.strictEqual(rt.rbIndice([1, 2, 3], -1), 3); assert.strictEqual(rt.rbIndice([1], 5), null); });
+t('delete, include?, take, join', () => { const a = [1, 2, 3]; assert.strictEqual(rt.rbRemover(a, 2), 2); assert.strictEqual(rt.rbRemover(a, 9), null); assert(rt.rbIncluir(a, 3)); assert.deepStrictEqual(rt.rbTomar(a, 10), [1, 3]); assert.strictEqual(rt.rbJuntar(['a', 'b'], ', '), 'a, b'); });
+
+// issue 10
+t('range', () => { const r = new RbRange(1, 5, true); assert.deepStrictEqual(r.toArray(), [1, 2, 3, 4]); assert(!rt.rbCobre(r, 5)); assert(rt.rbEntre(5, 1, 5)); assert(rt.rbVazio(new RbRange(5, 1))); });
+t('cada/mapear em hash e range', () => { assert.deepStrictEqual(rt.rbMapear(new RbRange(1, 3), (x) => x * 2), [2, 4, 6]); assert.deepStrictEqual(rt.rbMapear(RbHash.de([['a', 1]]), (k, v) => k + v), ['a1']); });
+t('count sem arg, com arg e com bloco', () => { const a = [true, false, true]; assert.strictEqual(rt.rbContar(a), 3); assert.strictEqual(rt.rbContar(a, true), 2); assert.strictEqual(rt.rbContar(a, (x) => x), 2); });
+t('sum de vazio, de floats; max de vazio', () => { assert.strictEqual(rt.rbSomar([]), 0); assert.strictEqual(s(rt.rbSomar([rbFloat(1), 2])), '3.0'); assert.strictEqual(rt.rbMax([]), null); assert.strictEqual(rt.rbMax([3, 9, 2]), 9); });
+t('select em hash devolve hash', () => assert(rt.rbSelecionar(RbHash.de([['a', 1], ['b', 2]]), (k, v) => v > 1) instanceof RbHash));
+t('format', () => { assert.strictEqual(rbFormat('%.2f', 2), '2.00'); assert.strictEqual(rbFormat('%05.1f|%d|%s|%%', 3.14159, 7.9, 'x'), '003.1|7|x|%'); assert.strictEqual(rbFormat('%-4s|%4s', 'a', 'b'), 'a   |   b'); });
+t('shift em vazio', () => assert.strictEqual(rt.rbShift([]), null));
+
+// issue 11
+t('strings', () => { assert.strictEqual(rt.rbChomp('ab\n'), 'ab'); assert.deepStrictEqual(rt.rbSplit(' a  b '), ['a', 'b']); assert.deepStrictEqual(rt.rbSplit('a,b,,', ','), ['a', 'b']); assert.strictEqual(rt.rbParaI('12abc'), 12); assert.strictEqual(rt.rbParaI('abc'), 0); assert.strictEqual(s(rt.rbParaF('3.5x')), '3.5'); assert.strictEqual(rt.rbTr('1.50', '.', ','), '1,50'); });
+
+// issue 12
+t('rbChamar e &:sym', () => { assert.deepStrictEqual([' a ', 'b '].map(rt.rbBlocoSimbolo('strip')), ['a', 'b']); assert.strictEqual(rt.rbChamar([1, 2], 'size'), 2); });
+t('hash com bloco', () => { const h = rt.rbHashComPadrao((hh, k) => hh.set(k, [])); rt.rbIndice(h, 'x').push(1); assert.deepStrictEqual(rt.rbIndice(h, 'x'), [1]); });
+
+// issue 14
+t('operadores', () => { class V { constructor(x) { this.x = x; } op_mais(o) { return new V(this.x + o.x); } } assert.strictEqual(rt.rbSomarOp(new V(1), new V(2)).x, 3); assert.strictEqual(rt.rbSomarOp(1, 2), 3); assert.throws(() => rt.rbSomarOp('a', 1), /implicit conversion/); });
+
+// issues 15 e 16
+t('Float() e erros', () => { assert.strictEqual(s(rt.rbConverterFloat('3.5')), '3.5'); assert.throws(() => rt.rbConverterFloat('abc'), /invalid value for Float/); assert.throws(() => rt.rbConverterFloat(null), (e) => e.name === 'TypeError'); assert.strictEqual(new rt.RuntimeError('x').message, 'x'); assert.strictEqual(new rt.StandardError().message, 'StandardError'); });
+t('ancestors', () => { class MeuErro extends rt.StandardError {} assert.deepStrictEqual(rt.rbAncestrais(MeuErro).slice(0, 3).map(s), ['MeuErro', 'StandardError', 'Exception']); });
+
+(async () => {
+  // issue 18
+  await t('fiber', async () => {
+    const f = new rt.RbFiber(async (id) => { const st = await rt.RbFiber.yield('a' + id); return 'fim:' + st; });
+    assert.strictEqual(await f.resume(1), 'a1');
+    assert.strictEqual(await f.resume('ok'), 'fim:ok');
+    await assert.rejects(() => f.resume(), /dead fiber/);
+  });
+  
+  // issues 19 a 22
+  await t('thread/sleep', async () => { const t0 = rt.rbRelogio(); const ths = [0.05, 0.05].map((d) => new rt.RbThread(async () => { await rt.rbSleep(d); return d; })); const v = await Promise.all(ths.map((x) => x.value())); assert.deepStrictEqual(v, [0.05, 0.05]); assert(rt.rbRelogio() - t0 < 0.09); });
+  await t('mutex serializa', async () => { const m = new rt.RbMutex(); let c = 0; await Promise.all([1, 2, 3].map(() => m.synchronize(async () => { const v = c; await rt.rbSleep(0.005); c = v + 1; }))); assert.strictEqual(c, 3); });
+  await t('async/tarefas', async () => { const ordem = []; await rt.rbAsync(async (p) => { p.async(async (t) => { await t.sleep(0.04); ordem.push('lenta'); }); const r = p.async(async (t) => { await t.sleep(0.01); ordem.push('rapida'); return 7; }); assert.strictEqual(await r.wait(), 7); }); assert.deepStrictEqual(ordem, ['rapida', 'lenta']); });
+  await t('ractor', async () => assert.strictEqual(await new rt.RbRactor((a) => a * 2, 4).value(), 8));
+  await t('times', () => assert.deepStrictEqual(rt.rbVezes(3, (i) => i), [0, 1, 2]));
+  
+  // issue 2 (saída)
+  const antes = process.stdout.write.bind(process.stdout); let buf = '';
+  process.stdout.write = (x) => { buf += x; return true; };
+  rt.rbPuts(); rt.rbPuts('a', [1, [2]], null); rt.rbPrint('x', 1); rt.rbP('s', rbFloat(2));
+  process.stdout.write = antes;
+  t('puts/print/p', () => assert.strictEqual(buf, '\na\n1\n2\n\nx1"s"\n2.0\n'));
+  
+  // exports: tudo que o MAPA lista existe
+  const lista = 'rbPuts rbPrint rbP rbToS RbFloat rbFloat rbDividir rbResto RbSimbolo rbSimbolo rbInspect rbClasse rbVerdadeiro rbIgual RbHash rbIndice rbDefinirIndice rbPrimeiro rbTamanho rbJuntar rbInserir rbIncluir rbRemover rbDup rbTomar RbRange rbCobre rbEntre rbVazio rbCada rbMapear rbSelecionar rbRejeitar rbContar rbSomar rbShift rbFormat rbMax rbGets rbChomp rbStrip rbSplit rbParaI rbParaF rbDowncase rbUpcase rbTr rbBlocoSimbolo rbMetodo rbHashComPadrao rbSomarOp rbSubtrairOp ArgumentError RbTypeError rbConverterFloat RuntimeError StandardError rbAncestrais RbFiber RbThread rbSleep rbRelogio RbMutex RbTarefa rbAsync rbVezes RbRactor rbStdin'.split(' ');
+  t('exports completos', () => { const falta = lista.filter((n) => !(n in rt)); assert.deepStrictEqual(falta, []); });
+  console.log(process.exitCode ? 'COM FALHAS' : 'OK: ' + ok + ' verificações');
+})();
