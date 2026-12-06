@@ -1,43 +1,52 @@
-/* ======================================================================
- * ruby2js.l — analisador léxico Flex do transpilador Ruby -> JavaScript
+/* ruby2js.l: analisador léxico Flex do transpilador Ruby -> JavaScript
  *
- * COMO USAR ESTE ARQUIVO
- *   - Cada issue tem um bloco na seção de regras (depois do segundo %%)
- *     com seus tokens e os casos léxicos a cobrir. Marque [ ] como [x].
- *   - Os 88 tokens vêm do ruby2js.y (ruby2js.tab.h gerado pelo Bison).
- *   - Métodos (join, map, upcase...) NÃO são tokens: devolva
- *     IDENTIFICADOR e deixe o gerador decidir pelo nome.
- *   - REGRA GERAL (topo do MAPA.md): cada token aceita todas as formas
- *     válidas, não só as dos exemplos.
+ * Seções do arquivo (procure por "Issue N" para achar a de cada issue):
+ *   1. PROLOGUE   includes e estado do analisador
+ *   2. OPÇÕES     estados e padrões com nome
+ *   3. REGRAS     uma seção por issue, na ordem das issues
  *
- * ESTADO DO ESQUELETO: não validado com o Flex. Ainda não há regras de
- * reconhecimento; a primeira (issue 1) deve incluir a regra final que
- * devolve ERRO_LEXICO para qualquer caractere desconhecido.
- * ====================================================================== */
+ * Regras novas entram ACIMA da REGRA FINAL (a última do arquivo).
+ * Métodos como join e map não são tokens: devolva IDENTIFICADOR.
+ *
+ * Compilar: bison -d ruby2js.y && flex ruby2js.l
+ */
 
 %{
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "ruby2js.tab.h"   /* tokens e yylval (gerado por: bison -d ruby2js.y) */
+#include "ruby2js.tab.h"   /* tokens e yylval, gerado por: bison -d ruby2js.y */
+
+/* ---- estado do analisador (issue 1) ---- */
+static int ultimo = 0;        /* último token devolvido (0 = nenhum ainda) */
+static int fim_enviado = 0;   /* FIMARQUIVO já foi devolvido? */
+int aninhamento = 0;          /* profundidade de ( [ { abertos */
+
+#define DEVOLVE(t) do { ultimo = (t); return (t); } while (0)
+
+/* Depois destes tokens a quebra de linha NÃO termina o comando */
+static int continua_linha(int t) {
+    switch (t) {
+        case VIRGULA: case IGUAL: case MAIS_IGUAL: case MENOS_IGUAL:
+        case MAIS: case MENOS: case VEZES: case DIVIDIDO: case RESTO: case ELEVADO:
+        case IGUAL_IGUAL: case DIFERENTE: case MAIOR: case MENOR:
+        case MAIOR_IGUAL: case MENOR_IGUAL: case E_LOGICO: case OU_LOGICO:
+        case PONTO: case INSERE: case SETA_HASH:
+            return 1;
+        default:
+            return 0;
+    }
+}
 %}
 
 %option noyywrap nounput noinput yylineno
 
-/* ---------------------------------------------------------------------
- * ESTADOS (start conditions)
- *   STRING   dentro de "...": texto, escapes e #{ (issue 2)
- *   INTERP   dentro de #{ ... }: lê expressões normais até } (issue 2)
- *   METODO   logo depois de PONTO: palavra reservada vira IDENTIFICADOR
- *            (valor.class, Fiber.yield) (issue 5)
- * --------------------------------------------------------------------- */
+/* estados: STRING dentro de "...", INTERP dentro de #{ }, METODO depois de "." */
 %x STRING
 %x INTERP
 %s METODO
 
-/* ---------------------------------------------------------------------
- * PADRÕES COM NOME (reaproveitados pelas regras)
- * --------------------------------------------------------------------- */
+/* padrões com nome */
 DIGITO      [0-9]
 INTEIRO     {DIGITO}+(_{DIGITO}+)*
 DECIMAL     {INTEIRO}\.{INTEIRO}([eE][-+]?{DIGITO}+)?
@@ -47,309 +56,102 @@ ESPACO      [ \t]
 
 %%
 
-  /* ====================================================================
-   * REGRAS — escreva as regras de cada issue no bloco dela.
-   * Ordem importa: palavras reservadas antes de IDENTIFICADOR, operadores
-   * longos (**, ==, <=, ..., ::) antes dos curtos.
-   * ==================================================================== */
+  /* ---- Issue 1: Estrutura executável ----
+   * tokens: FIMDELINHA, FIMARQUIVO, ERRO_LEXICO, ABRE_PAR, FECHA_PAR, VIRGULA */
 
-  /* ======================================================================
-   * DIA 1 · ISSUE 1 · Aretuza · Estrutura executável
-   * Tokens: FIMDELINHA, FIMARQUIVO, ERRO_LEXICO, ABRE_PAR, FECHA_PAR,
-   *   VIRGULA
-   *
-   * Léxico a cobrir:
-   *   [ ] comentário # vai até o fim da linha; espaços e tabs ignorados
-   *   [ ] FIMDELINHA só quando a linha termina um comando (ignore a quebra
-   *       dentro de ( [ { e depois de operador, vírgula ou =)
-   *   [ ] última regra: qualquer outro caractere devolve ERRO_LEXICO
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] FIMDELINHA
-   *   [ ] FIMARQUIVO
-   *   [ ] ERRO_LEXICO
-   *   [ ] ABRE_PAR
-   *   [ ] FECHA_PAR
-   *   [ ] VIRGULA
-   * ====================================================================== */
+[ \t\r]+       { /* espaços e tabs: ignorados */ }
 
-  /* ======================================================================
-   * DIA 1 · ISSUE 2 · Ana · Strings e saída
-   * Tokens: PUTS, PRINT, P, STRING, STRING_INICIO, INTERP_INICIO,
-   *   INTERP_FIM, STRING_MEIO, STRING_FIM
-   *
-   * Léxico a cobrir:
-   *   [ ] "..." abre o estado STRING; 'aspas simples' não interpolam
-   *   [ ] dentro de STRING: \n \t \\ \" \#, ## antes de #{ e \ no fim da
-   *       linha (junta duas linhas)
-   *   [ ] #{ abre INTERP_INICIO, } devolve INTERP_FIM; aspas dentro de #{ }
-   *       valem
-   *   [ ] UTF-8: bytes acima de 127 fazem parte do texto
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] PUTS
-   *   [ ] PRINT
-   *   [ ] P
-   *   [ ] STRING
-   *   [ ] STRING_INICIO
-   *   [ ] INTERP_INICIO
-   *   [ ] INTERP_FIM
-   *   [ ] STRING_MEIO
-   *   [ ] STRING_FIM
-   * ====================================================================== */
+\\\r?\n        { /* barra no fim da linha: o comando continua na próxima */ }
 
-  /* ======================================================================
-   * DIA 1 · ISSUE 3 · Clara · Aritmética
-   * Tokens: NUMERO_INTEIRO, NUMERO_DECIMAL, MAIS, MENOS, VEZES, DIVIDIDO,
-   *   RESTO, ELEVADO
-   *
-   * Léxico a cobrir:
-   *   [ ] 15_000 (inteiro com sublinhado) e 2**3 sem espaços
-   *   [ ] decimal exige dígitos dos dois lados do ponto (0.5, 200.0)
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] NUMERO_INTEIRO
-   *   [ ] NUMERO_DECIMAL
-   *   [ ] MAIS
-   *   [ ] MENOS
-   *   [ ] VEZES
-   *   [ ] DIVIDIDO
-   *   [ ] RESTO
-   *   [ ] ELEVADO
-   * ====================================================================== */
+#[^\n]*        { /* comentário até o fim da linha: ignorado */ }
 
-  /* ======================================================================
-   * DIA 1 · ISSUE 4 · Sthefanny · Variáveis e atribuições
-   * Tokens: IDENTIFICADOR, CONSTANTE, IGUAL, MAIS_IGUAL, MENOS_IGUAL
-   *
-   * Léxico a cobrir:
-   *   [ ] empty? e block_given? são IDENTIFICADOR (terminam em ? ou !)
-   *   [ ] CONSTANTE começa com maiúscula; IDENTIFICADOR com minúscula ou _
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] IDENTIFICADOR
-   *   [ ] CONSTANTE
-   *   [ ] IGUAL
-   *   [ ] MAIS_IGUAL
-   *   [ ] MENOS_IGUAL
-   * ====================================================================== */
+\n             {
+                 /* só vira FIMDELINHA quando termina um comando: ignorada
+                  * dentro de ( [ {, no começo do arquivo, em linhas vazias
+                  * e depois de operador, vírgula ou = */
+                 if (aninhamento > 0 || ultimo == 0 || ultimo == FIMDELINHA
+                     || continua_linha(ultimo)) {
+                     /* ignora */
+                 } else {
+                     DEVOLVE(FIMDELINHA);
+                 }
+               }
 
-  /* ======================================================================
-   * DIA 2 · ISSUE 5 · Ana · Tipos e valores
-   * Tokens: VERDADEIRO, FALSO, NIL, SIMBOLO, PONTO
-   *
-   * Léxico a cobrir:
-   *   [ ] :@processador é SIMBOLO; símbolos com _, ? e !
-   *   [ ] estado METODO depois de PONTO: valor.class e Fiber.yield saem como
-   *       IDENTIFICADOR
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] VERDADEIRO
-   *   [ ] FALSO
-   *   [ ] NIL
-   *   [ ] SIMBOLO
-   *   [ ] PONTO
-   * ====================================================================== */
+"("            { aninhamento++; DEVOLVE(ABRE_PAR); }
+")"            { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_PAR); }
+","            { DEVOLVE(VIRGULA); }
 
-  /* ======================================================================
-   * DIA 2 · ISSUE 6 · Clara · Operadores relacionais e lógicos
-   * Tokens: IGUAL_IGUAL, DIFERENTE, MAIOR, MENOR, MAIOR_IGUAL, MENOR_IGUAL,
-   *   E_LOGICO, OU_LOGICO, NAO_LOGICO
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] IGUAL_IGUAL
-   *   [ ] DIFERENTE
-   *   [ ] MAIOR
-   *   [ ] MENOR
-   *   [ ] MAIOR_IGUAL
-   *   [ ] MENOR_IGUAL
-   *   [ ] E_LOGICO
-   *   [ ] OU_LOGICO
-   *   [ ] NAO_LOGICO
-   * ====================================================================== */
+<<EOF>>        {
+                 /* fecha o último comando (se faltou \n) e devolve
+                  * FIMARQUIVO uma única vez; depois encerra (0) */
+                 if (fim_enviado) yyterminate();
+                 if (ultimo != 0 && ultimo != FIMDELINHA) DEVOLVE(FIMDELINHA);
+                 fim_enviado = 1;
+                 DEVOLVE(FIMARQUIVO);
+               }
 
-  /* ======================================================================
-   * DIA 2 · ISSUE 7 · Sthefanny · Condicionais
-   * Tokens: IF, ELSIF, ELSE, UNLESS, CASE, WHEN, THEN, END, INTERROGACAO,
-   *   DOIS_PONTOS
-   *
-   * Léxico a cobrir:
-   *   [ ] INTERROGACAO e DOIS_PONTOS do ternário não podem se confundir com
-   *       ? de nome e : de símbolo
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] IF
-   *   [ ] ELSIF
-   *   [ ] ELSE
-   *   [ ] UNLESS
-   *   [ ] CASE
-   *   [ ] WHEN
-   *   [ ] THEN
-   *   [ ] END
-   *   [ ] INTERROGACAO
-   *   [ ] DOIS_PONTOS
-   * ====================================================================== */
+  /* ---- Issue 2: Strings e saída ----
+   * tokens: PUTS, PRINT, P, STRING, STRING_INICIO, INTERP_INICIO,
+   *   INTERP_FIM, STRING_MEIO, STRING_FIM */
 
-  /* ======================================================================
-   * DIA 2 · ISSUE 8 · Aretuza · Repetições
-   * Tokens: WHILE, UNTIL, FOR, IN, DO, BREAK, NEXT, REDO, BARRA
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] WHILE
-   *   [ ] UNTIL
-   *   [ ] FOR
-   *   [ ] IN
-   *   [ ] DO
-   *   [ ] BREAK
-   *   [ ] NEXT
-   *   [ ] REDO
-   *   [ ] BARRA
-   * ====================================================================== */
+  /* ---- Issue 3: Aritmética ----
+   * tokens: NUMERO_INTEIRO, NUMERO_DECIMAL, MAIS, MENOS, VEZES, DIVIDIDO,
+   *   RESTO, ELEVADO */
 
-  /* ======================================================================
-   * DIA 3 · ISSUE 9 · Ana · Arrays e hashes
-   * Tokens: ABRE_COL, FECHA_COL, ABRE_CHAVE, FECHA_CHAVE, ROTULO, INSERE,
-   *   LISTA_PALAVRAS
-   *
-   * Léxico a cobrir:
-   *   [ ] produto:, (rótulo sem valor) e rótulo antes de valor em hash e em
-   *       argumento nomeado
-   *   [ ] %w[a b c] vira LISTA_PALAVRAS; << vira INSERE
-   *   [ ] { depois de = , ( [ << é hash; depois de chamada ou ) é bloco
-   *       (ponto 8 das decisões; combinar com Aretuza)
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] ABRE_COL
-   *   [ ] FECHA_COL
-   *   [ ] ABRE_CHAVE
-   *   [ ] FECHA_CHAVE
-   *   [ ] ROTULO
-   *   [ ] INSERE
-   *   [ ] LISTA_PALAVRAS
-   * ====================================================================== */
+  /* ---- Issue 4: Variáveis e atribuições ----
+   * tokens: IDENTIFICADOR, CONSTANTE, IGUAL, MAIS_IGUAL, MENOS_IGUAL */
 
-  /* ======================================================================
-   * DIA 3 · ISSUE 10 · Clara · Ranges e iteração
-   * Tokens: PONTO_PONTO, TRES_PONTOS
-   *
-   * Léxico a cobrir:
-   *   [ ] .. e ... antes de PONTO; 1..5 não pode ler 1. como decimal
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] PONTO_PONTO
-   *   [ ] TRES_PONTOS
-   * ====================================================================== */
+  /* ---- Issue 5: Tipos e valores ----
+   * tokens: VERDADEIRO, FALSO, NIL, SIMBOLO, PONTO */
 
-  /* ======================================================================
-   * DIA 3 · ISSUE 11 · Sthefanny · Métodos e parâmetros
-   * Tokens: DEF, RETURN
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] DEF
-   *   [ ] RETURN
-   * ====================================================================== */
+  /* ---- Issue 6: Operadores relacionais e lógicos ----
+   * tokens: IGUAL_IGUAL, DIFERENTE, MAIOR, MENOR, MAIOR_IGUAL,
+   *   MENOR_IGUAL, E_LOGICO, OU_LOGICO, NAO_LOGICO */
 
-  /* ======================================================================
-   * DIA 3 · ISSUE 12 · Aretuza · Blocos, lambdas e procs
-   * Tokens: SETA, E_COMERCIAL, YIELD, REQUIRE
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] SETA
-   *   [ ] E_COMERCIAL
-   *   [ ] YIELD
-   *   [ ] REQUIRE
-   * ====================================================================== */
+  /* ---- Issue 7: Condicionais ----
+   * tokens: IF, ELSIF, ELSE, UNLESS, CASE, WHEN, THEN, END, INTERROGACAO,
+   *   DOIS_PONTOS */
 
-  /* ======================================================================
-   * DIA 4 · ISSUE 13 · Ana · Classes e objetos
-   * Tokens: CLASS, SELF, VAR_INSTANCIA
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] CLASS
-   *   [ ] SELF
-   *   [ ] VAR_INSTANCIA
-   * ====================================================================== */
+  /* ---- Issue 8: Repetições ----
+   * tokens: WHILE, UNTIL, FOR, IN, DO, BREAK, NEXT, REDO, BARRA */
 
-  /* ======================================================================
-   * DIA 4 · ISSUE 14 · Clara · Herança e sobrecarga
-   * Tokens: nenhum novo
-   * ====================================================================== */
+  /* ---- Issue 9: Arrays e hashes ----
+   * tokens: ABRE_COL, FECHA_COL, ABRE_CHAVE, FECHA_CHAVE, ROTULO, INSERE,
+   *   LISTA_PALAVRAS */
 
-  /* ======================================================================
-   * DIA 4 · ISSUE 15 · Sthefanny · Tratamento de exceções
-   * Tokens: BEGIN_BLOCO, RESCUE, ENSURE, RAISE, SETA_HASH
-   *
-   * Léxico a cobrir:
-   *   [ ] => vira SETA_HASH (rescue Classe => e)
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] BEGIN_BLOCO
-   *   [ ] RESCUE
-   *   [ ] ENSURE
-   *   [ ] RAISE
-   *   [ ] SETA_HASH
-   * ====================================================================== */
+  /* ---- Issue 10: Ranges e iteração ----
+   * tokens: PONTO_PONTO, TRES_PONTOS */
 
-  /* ======================================================================
-   * DIA 4 · ISSUE 16 · Aretuza · Exceções personalizadas
-   * Tokens: SUPER
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] SUPER
-   * ====================================================================== */
+  /* ---- Issue 11: Métodos e parâmetros ----
+   * tokens: DEF, RETURN */
 
-  /* ======================================================================
-   * DIA 5 · ISSUE 17 · Ana · Eventos e callbacks
-   * Tokens: nenhum novo
-   * ====================================================================== */
+  /* ---- Issue 12: Blocos, lambdas e procs ----
+   * tokens: SETA, E_COMERCIAL, YIELD, REQUIRE */
 
-  /* ======================================================================
-   * DIA 5 · ISSUE 18 · Clara · Fibers
-   * Tokens: nenhum novo
-   * ====================================================================== */
+  /* ---- Issue 13: Classes e objetos ----
+   * tokens: CLASS, SELF, VAR_INSTANCIA */
 
-  /* ======================================================================
-   * DIA 5 · ISSUE 19 · Sthefanny · Threads
-   * Tokens: DOIS_PONTOS_DUPLO
-   *
-   * Léxico a cobrir:
-   *   [ ] :: vira DOIS_PONTOS_DUPLO (Process::CLOCK_MONOTONIC)
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] DOIS_PONTOS_DUPLO
-   * ====================================================================== */
+  /* ---- Issue 15: Tratamento de exceções ----
+   * tokens: BEGIN_BLOCO, RESCUE, ENSURE, RAISE, SETA_HASH */
 
-  /* ======================================================================
-   * DIA 5 · ISSUE 20 · Aretuza · Mutex
-   * Tokens: nenhum novo
-   * ====================================================================== */
+  /* ---- Issue 16: Exceções personalizadas ----
+   * tokens: SUPER */
 
-  /* ======================================================================
-   * DIA 6 · ISSUE 21 · Ana · Async
-   * Tokens: nenhum novo
-   * ====================================================================== */
+  /* ---- Issue 19: Threads ----
+   * tokens: DOIS_PONTOS_DUPLO */
 
-  /* ======================================================================
-   * DIA 6 · ISSUE 22 · Clara · Ractors
-   * Tokens: nenhum novo
-   * ====================================================================== */
+  /* ---- Issue 23: Referências e escopos ----
+   * tokens: VAR_GLOBAL, VAR_CLASSE */
 
-  /* ======================================================================
-   * DIA 6 · ISSUE 23 · Sthefanny · Referências e escopos
-   * Tokens: VAR_GLOBAL, VAR_CLASSE
-   *
-   * Tokens (marque quando devolvidos pelo Flex):
-   *   [ ] VAR_GLOBAL
-   *   [ ] VAR_CLASSE
-   * ====================================================================== */
+  /* ---- REGRA FINAL (issue 1): deixe SEMPRE por último ----
+   * Num empate de tamanho o Flex usa a regra que aparece primeiro; se esta
+   * viesse antes, venceria os tokens de um caractere (+, -, *, ...). */
 
-  /* ======================================================================
-   * DIA 6 · ISSUE 24 · Aretuza · Integração do runtime
-   * Tokens: nenhum novo
-   * ====================================================================== */
-
-  /* Issues 25 a 28 (Dia 7): sem tokens novos. Testar, corrigir e documentar. */
+.              {
+                 fprintf(stderr, "erro léxico na linha %d: caractere inesperado '%s'\n",
+                         yylineno, yytext);
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(ERRO_LEXICO);
+               }
 
 %%
-
-/* Epílogo: yywrap já está desativado por %option noyywrap. */

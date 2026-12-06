@@ -1,30 +1,17 @@
 'use strict';
-// ======================================================================
-// ruby_runtime.js — funções e classes usadas pelo JavaScript gerado
+// ruby_runtime.js: funções e classes usadas pelo JavaScript gerado
 //
-// COMO USAR ESTE ARQUIVO
-//   - Seções por dia e issue, na ordem do MAPA.md, cada uma com o seu
-//     responsável e uma lista [ ] para marcar [x].
-//   - O esqueleto já traz uma implementação de cada item e foi validado
-//     com Node (testes/runtime_smoke.js). Cada issue confere os casos da
-//     sua lista "Cobrir" e os testes [VARIAÇÕES] antes de marcar.
-//   - Convenção de nomes: classes RbXxx, funções rbXxx, erros com o nome
-//     do Ruby (ArgumentError, RuntimeError...).
-//   - Métodos do Ruby chamados por nome entram na tabela única rbMetodos
-//     (ponto 9): cada issue acrescenta só as suas linhas.
-//   - Decisões em aberto que afetam este arquivo: Float x Integer (ponto
-//     1, ver issue 3) e estratégia assíncrona (pontos 2 e 7, issues 18-22).
-// ======================================================================
+// Seções por issue (procure por "Issue N"). Cada item é uma função rbXxx
+// ou classe RbXxx. Métodos chamados por nome entram na tabela rbMetodos.
+// Pendências: Float x Integer (ver RbFloat) e estratégia assíncrona (issues 18 a 22).
+//
+// Testar: node tests/runtime_smoke.js
 
 const fs = require('fs');
 
-// ======================================================================
-// BASE COMUM (sem issue própria): vem antes de tudo porque as outras
-// seções dependem destas classes. Valores do Ruby no JavaScript:
-//   nil -> null | Integer -> number | Float -> RbFloat | Symbol -> RbSimbolo
-//   Hash -> RbHash | Range -> RbRange | Array -> Array | String -> string
-// [NOVO] ZeroDivisionError e FiberError: não estavam na lista do plano.
-// ======================================================================
+// ---- Base comum (antes de tudo: as outras seções dependem destas classes) ----
+// Valores: nil=null, Integer=number, Float=RbFloat, Symbol=RbSimbolo,
+// Hash=RbHash, Range=RbRange, Array=Array, String=string.
 
 // Tabela única nome Ruby -> função do runtime (ponto 9 das decisões).
 // Cada issue acrescenta só as suas linhas com Object.assign(rbMetodos, {...}).
@@ -56,14 +43,7 @@ const _ehFloat = (x) => x instanceof RbFloat;
 const _ehNumero = (x) => typeof x === 'number' || x instanceof RbFloat;
 const _n = (x) => (x instanceof RbFloat ? x.v : x);
 
-// ======================================================================
-// DIA 1 · ISSUE 2 · Ana · Strings e saída
-// Runtime desta issue:
-//   [ ] rbPuts
-//   [ ] rbPrint
-//   [ ] rbP
-//   [ ] rbToS
-// ======================================================================
+// ---- Issue 2: Strings e saída ----
 function rbToS(v) {
   if (v === null || v === undefined) return '';
   if (typeof v === 'string') return v;
@@ -92,13 +72,7 @@ function rbP(...args) {
   return args.length === 0 ? null : args.length === 1 ? args[0] : args;
 }
 
-// ======================================================================
-// DIA 1 · ISSUE 3 · Clara · Aritmética
-// Runtime desta issue:
-//   [ ] rbFloat
-//   [ ] rbDividir
-//   [ ] rbResto
-// ======================================================================
+// ---- Issue 3: Aritmética ----
 // DECISÃO PENDENTE (ponto 1): Float é um objeto RbFloat. Literais decimais
 // viram rbFloat(200.0) e imprimem "200.0". Limite conhecido: + - * ** entre
 // RbFloat devolvem number JS (perdem o "ser Float"); a Clara decide se o
@@ -128,14 +102,7 @@ function rbResto(a, b) {
   return ((x % y) + y) % y; // sinal do divisor: -7 % 3 = 2
 }
 
-// ======================================================================
-// DIA 2 · ISSUE 5 · Ana · Tipos e valores
-// Runtime desta issue:
-//   [ ] RbSimbolo
-//   [ ] rbSimbolo
-//   [ ] rbInspect
-//   [ ] rbClasse
-// ======================================================================
+// ---- Issue 5: Tipos e valores ----
 class RbSimbolo {
   constructor(nome) { this.nome = nome; }
   to_s() { return this.nome; }
@@ -174,12 +141,7 @@ function rbClasse(v) {
 }
 Object.assign(rbMetodos, { class: rbClasse, inspect: rbInspect });
 
-// ======================================================================
-// DIA 2 · ISSUE 6 · Clara · Operadores relacionais e lógicos
-// Runtime desta issue:
-//   [ ] rbVerdadeiro
-//   [ ] rbIgual
-// ======================================================================
+// ---- Issue 6: Operadores relacionais e lógicos ----
 function rbVerdadeiro(v) { return v !== false && v !== null && v !== undefined; } // 0 e "" são verdadeiros
 function rbIgual(a, b) {
   if (a === null || a === undefined || b === null || b === undefined) {
@@ -192,11 +154,7 @@ function rbIgual(a, b) {
   return a === b;
 }
 
-// ======================================================================
-// DIA 2 · ISSUE 7 · Sthefanny · Condicionais
-// Runtime desta issue:
-//   [ ] rbCasa
-// ======================================================================
+// ---- Issue 7: Condicionais ----
 // rbCasa(padrao, valor): o === do Ruby usado por "when".
 // Range -> cobre; classe -> é instância; RegExp -> casa; resto -> ==.
 function rbCasa(padrao, valor) {
@@ -207,21 +165,7 @@ function rbCasa(padrao, valor) {
   return rbIgual(padrao, valor);
 }
 
-// ======================================================================
-// DIA 3 · ISSUE 9 · Ana · Arrays e hashes
-// Runtime desta issue:
-//   [ ] RbHash
-//   [ ] rbIndice
-//   [ ] rbDefinirIndice
-//   [ ] rbPrimeiro
-//   [ ] rbTamanho
-//   [ ] rbJuntar
-//   [ ] rbInserir
-//   [ ] rbIncluir
-//   [ ] rbRemover
-//   [ ] rbDup
-//   [ ] rbTomar
-// ======================================================================
+// ---- Issue 9: Arrays e hashes ----
 class RbHash {
   constructor(padrao = null) { this.mapa = new Map(); this.padrao = padrao; this.proc = null; }
   static de(pares) { const h = new RbHash(); for (const [k, v] of pares) h.set(k, v); return h; }
@@ -299,23 +243,7 @@ Object.assign(rbMetodos, {
   'include?': rbIncluir, delete: rbRemover, take: rbTomar,
 });
 
-// ======================================================================
-// DIA 3 · ISSUE 10 · Clara · Ranges e iteração
-// Runtime desta issue:
-//   [ ] RbRange
-//   [ ] rbCobre
-//   [ ] rbEntre
-//   [ ] rbVazio
-//   [ ] rbCada
-//   [ ] rbMapear
-//   [ ] rbSelecionar
-//   [ ] rbRejeitar
-//   [ ] rbContar
-//   [ ] rbSomar
-//   [ ] rbShift
-//   [ ] rbFormat
-//   [ ] rbMax
-// ======================================================================
+// ---- Issue 10: Ranges e iteração ----
 class RbRange {
   constructor(inicio, fim, exclusivo = false) { this.inicio = inicio; this.fim = fim; this.exclusivo = exclusivo; }
   *[Symbol.iterator]() {
@@ -405,19 +333,7 @@ Object.assign(rbMetodos, {
   sum: rbSomar, shift: rbShift, 'empty?': rbVazio, 'cover?': rbCobre, 'between?': rbEntre, max: rbMax,
 });
 
-// ======================================================================
-// DIA 3 · ISSUE 11 · Sthefanny · Métodos e parâmetros
-// Runtime desta issue:
-//   [ ] rbGets
-//   [ ] rbChomp
-//   [ ] rbStrip
-//   [ ] rbSplit
-//   [ ] rbParaI
-//   [ ] rbParaF
-//   [ ] rbDowncase
-//   [ ] rbUpcase
-//   [ ] rbTr
-// ======================================================================
+// ---- Issue 11: Métodos e parâmetros ----
 let _linhasStdin = null;
 let _posStdin = 0;
 function rbGets() {
@@ -474,13 +390,7 @@ Object.assign(rbMetodos, {
   downcase: rbDowncase, upcase: rbUpcase, tr: rbTr,
 });
 
-// ======================================================================
-// DIA 3 · ISSUE 12 · Aretuza · Blocos, lambdas e procs
-// Runtime desta issue:
-//   [ ] rbBlocoSimbolo
-//   [ ] rbMetodo
-//   [ ] rbHashComPadrao
-// ======================================================================
+// ---- Issue 12: Blocos, lambdas e procs ----
 // rbChamar(obj, 'nome', ...args): usado por gerar_chamada_metodo quando o
 // nome não é conhecido em tempo de geração. Objeto de classe do usuário com
 // o método próprio tem prioridade; senão vale a tabela rbMetodos.
@@ -510,12 +420,7 @@ function rbHashComPadrao(fn) { // Hash.new { |hash, chave| ... }
 }
 Object.assign(rbMetodos, { call: (f, ...a) => f(...a) });
 
-// ======================================================================
-// DIA 4 · ISSUE 14 · Clara · Herança e sobrecarga
-// Runtime desta issue:
-//   [ ] rbSomarOp
-//   [ ] rbSubtrairOp
-// ======================================================================
+// ---- Issue 14: Herança e sobrecarga ----
 // Convenção para a issue 14: operadores de classe do usuário viram métodos
 // op_mais, op_menos, op_igual (nome_operador gera esses nomes).
 function rbSomarOp(a, b) {
@@ -536,14 +441,7 @@ function rbSubtrairOp(a, b) {
 }
 Object.assign(rbMetodos, { to_s: rbToS });
 
-// ======================================================================
-// DIA 4 · ISSUE 15 · Sthefanny · Tratamento de exceções
-// Runtime desta issue:
-//   [ ] ArgumentError
-//   [ ] RbTypeError
-//   [ ] rbConverterFloat
-//   [ ] RuntimeError
-// ======================================================================
+// ---- Issue 15: Tratamento de exceções ----
 class ArgumentError extends StandardError {}
 class RbTypeError extends StandardError {}
 RbTypeError.rubyName = 'TypeError'; // no Ruby a classe se chama TypeError
@@ -559,12 +457,7 @@ function rbConverterFloat(v) { // Float(x)
   return new RbFloat(parseFloat(t.replace(/_/g, '')));
 }
 
-// ======================================================================
-// DIA 4 · ISSUE 16 · Aretuza · Exceções personalizadas
-// Runtime desta issue:
-//   [ ] StandardError
-//   [ ] rbAncestrais
-// ======================================================================
+// ---- Issue 16: Exceções personalizadas ----
 // StandardError fica na BASE COMUM, no topo do arquivo (a issue 15 a estende).
 function rbAncestrais(cls) {
   const nomes = [];
@@ -576,11 +469,7 @@ function rbAncestrais(cls) {
 }
 Object.assign(rbMetodos, { message: (e) => e.message, ancestors: rbAncestrais });
 
-// ======================================================================
-// DIA 5 · ISSUE 18 · Clara · Fibers
-// Runtime desta issue:
-//   [ ] RbFiber
-// ======================================================================
+// ---- Issue 18: Fibers ----
 // Fiber sobre async/await (estratégia do ponto 7): resume e Fiber.yield são
 // assíncronos, então o gerador emite await nos dois.
 class RbFiber {
@@ -615,13 +504,7 @@ class RbFiber {
 }
 RbFiber.atual = null;
 
-// ======================================================================
-// DIA 5 · ISSUE 19 · Sthefanny · Threads
-// Runtime desta issue:
-//   [ ] RbThread
-//   [ ] rbSleep
-//   [ ] rbRelogio
-// ======================================================================
+// ---- Issue 19: Threads ----
 // Thread começa a rodar na criação; value() espera o resultado.
 class RbThread {
   constructor(fn, ...args) { this.promessa = (async () => fn(...args))(); }
@@ -631,11 +514,7 @@ function rbSleep(segundos) { return new Promise((r) => setTimeout(r, _n(segundos
 function rbRelogio() { return Number(process.hrtime.bigint()) / 1e9; } // Process.clock_gettime
 Object.assign(rbMetodos, { value: (t) => t.value() });
 
-// ======================================================================
-// DIA 5 · ISSUE 20 · Aretuza · Mutex
-// Runtime desta issue:
-//   [ ] RbMutex
-// ======================================================================
+// ---- Issue 20: Mutex ----
 class RbMutex {
   constructor() { this._fila = Promise.resolve(); }
   async synchronize(fn) {
@@ -647,13 +526,7 @@ class RbMutex {
   }
 }
 
-// ======================================================================
-// DIA 6 · ISSUE 21 · Ana · Async
-// Runtime desta issue:
-//   [ ] RbTarefa
-//   [ ] rbAsync
-//   [ ] rbVezes
-// ======================================================================
+// ---- Issue 21: Async ----
 class RbTarefa {
   constructor(fn, pai = null) {
     this.pai = pai;
@@ -672,28 +545,16 @@ function rbAsync(fn) { return new RbTarefa(fn).promessa; } // Async do |parent| 
 function rbVezes(n, fn) { const r = []; for (let i = 0; i < n; i++) r.push(fn(i)); return r; } // n.times
 Object.assign(rbMetodos, { times: rbVezes, wait: (t) => t.wait() });
 
-// ======================================================================
-// DIA 6 · ISSUE 22 · Clara · Ractors
-// Runtime desta issue:
-//   [ ] RbRactor
-// ======================================================================
+// ---- Issue 22: Ractors ----
 class RbRactor {
   constructor(fn, ...args) { this.promessa = (async () => fn(...args))(); }
   async value() { const v = await this.promessa; return v === undefined ? null : v; }
 }
 
-// ======================================================================
-// DIA 6 · ISSUE 23 · Sthefanny · Referências e escopos
-// Runtime desta issue:
-//   [ ] rbStdin
-// ======================================================================
+// ---- Issue 23: Referências e escopos ----
 const rbStdin = { gets: rbGets }; // $stdin.gets
 
-// ======================================================================
-// DIA 6 · ISSUE 24 · Aretuza · Integração do runtime
-// Runtime desta issue:
-//   [ ] module.exports
-// ======================================================================
+// ---- Issue 24: Integração do runtime ----
 module.exports = {
   // base
   StandardError, ZeroDivisionError, FiberError, RbClasse, rbClasseNomeada, rbMetodos,
