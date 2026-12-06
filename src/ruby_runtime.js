@@ -193,6 +193,21 @@ function rbIgual(a, b) {
 }
 
 // ======================================================================
+// DIA 2 · ISSUE 7 · Sthefanny · Condicionais
+// Runtime desta issue:
+//   [ ] rbCasa
+// ======================================================================
+// rbCasa(padrao, valor): o === do Ruby usado por "when".
+// Range -> cobre; classe -> é instância; RegExp -> casa; resto -> ==.
+function rbCasa(padrao, valor) {
+  if (padrao instanceof RbRange) return _ehNumero(valor) || typeof valor === 'string' ? rbCobre(padrao, valor) : false;
+  if (padrao instanceof RbClasse) return rbClasse(valor) === padrao;
+  if (typeof padrao === 'function' && /^class\s/.test(Function.prototype.toString.call(padrao))) return valor instanceof padrao;
+  if (padrao instanceof RegExp) return typeof valor === 'string' && padrao.test(valor);
+  return rbIgual(padrao, valor);
+}
+
+// ======================================================================
 // DIA 3 · ISSUE 9 · Ana · Arrays e hashes
 // Runtime desta issue:
 //   [ ] RbHash
@@ -690,6 +705,8 @@ module.exports = {
   RbSimbolo, rbSimbolo, rbInspect, rbClasse,
   // issue 6
   rbVerdadeiro, rbIgual,
+  // issue 7
+  rbCasa,
   // issue 9
   RbHash, rbIndice, rbDefinirIndice, rbPrimeiro, rbTamanho, rbJuntar, rbInserir, rbIncluir,
   rbRemover, rbDup, rbTomar,
