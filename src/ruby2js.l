@@ -57,10 +57,10 @@ static int continua_linha(int t) {
 
 %option noyywrap nounput noinput noyy_top_state yylineno stack
 
-/* estados: STRING dentro de "...", INTERP dentro de #{ }, METODO depois de "."
- * STRING e INTERP se empilham (yy_push_state / yy_pop_state): uma string pode
+/* estados: ESTADO_STRING dentro de "...", INTERP dentro de #{ }, METODO depois de "."
+ * ESTADO_STRING e INTERP se empilham (yy_push_state / yy_pop_state): uma string pode
  * ter #{ } e, dentro dele, outra string, e assim por diante. */
-%x STRING
+%x ESTADO_STRING
 %x INTERP
 %s METODO
 
@@ -123,25 +123,25 @@ ESPACO      [ \t]
                }
 
   /* "aspas duplas": STRING_INICIO, pedaços de texto e #{ }, STRING_FIM */
-<INITIAL,INTERP>\" { yy_push_state(STRING); DEVOLVE(STRING_INICIO); }
+<INITIAL,INTERP>\" { yy_push_state(ESTADO_STRING); DEVOLVE(STRING_INICIO); }
 
-<STRING>\"        { yy_pop_state(); DEVOLVE(STRING_FIM); }
-<STRING>"#{"      { yy_push_state(INTERP); DEVOLVE(INTERP_INICIO); }
-<STRING>\\n       { TEXTO("\n"); }
-<STRING>\\t       { TEXTO("\t"); }
-<STRING>\\\\      { TEXTO("\\"); }
-<STRING>\\\"      { TEXTO("\""); }
-<STRING>\\#       { TEXTO("#"); }
-<STRING>\\\r?\n   { /* \ no fim da linha: junta com a próxima */ }
-<STRING>\\(.|\n)  { TEXTO(yytext + 1); /* escape desconhecido: só o caractere */ }
-<STRING>#         { TEXTO("#"); /* cerquilha que não abre interpolação */ }
-<STRING>[^"\\#]+  { TEXTO(yytext); /* texto comum; bytes UTF-8 (>127) entram aqui */ }
+<ESTADO_STRING>\"        { yy_pop_state(); DEVOLVE(STRING_FIM); }
+<ESTADO_STRING>"#{"      { yy_push_state(INTERP); DEVOLVE(INTERP_INICIO); }
+<ESTADO_STRING>\\n       { TEXTO("\n"); }
+<ESTADO_STRING>\\t       { TEXTO("\t"); }
+<ESTADO_STRING>\\\\      { TEXTO("\\"); }
+<ESTADO_STRING>\\\"      { TEXTO("\""); }
+<ESTADO_STRING>\\#       { TEXTO("#"); }
+<ESTADO_STRING>\\\r?\n   { /* \ no fim da linha: junta com a próxima */ }
+<ESTADO_STRING>\\(.|\n)  { TEXTO(yytext + 1); /* escape desconhecido: só o caractere */ }
+<ESTADO_STRING>#         { TEXTO("#"); /* cerquilha que não abre interpolação */ }
+<ESTADO_STRING>[^"\\#]+  { TEXTO(yytext); /* texto comum; bytes UTF-8 (>127) entram aqui */ }
 
   /* dentro de #{ }: espaços e quebras ignorados; } volta para a string */
 <INTERP>[ \t\r\n]+ { /* ignorado */ }
 <INTERP>"}"       { yy_pop_state(); DEVOLVE(INTERP_FIM); }
 
-<STRING,INTERP><<EOF>> {
+<ESTADO_STRING,INTERP><<EOF>> {
                  fprintf(stderr, "erro léxico na linha %d: string não terminada\n", yylineno);
                  BEGIN(INITIAL);
                  yylval.str = strdup("");

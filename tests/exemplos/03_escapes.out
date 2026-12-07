@@ -6,7 +6,7 @@ aspas: "x"
 cerquilha: #{nao}
 dupla: #x
 um # solto
-simples: #{nao} \n e ' e \
+simples: #{nao} \n e ' e fim
 junta linhas
 UTF-8: ação ✓
 js: $ ${x} `crase`

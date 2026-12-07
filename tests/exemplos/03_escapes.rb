@@ -5,7 +5,7 @@ puts "aspas: \"x\""
 puts "cerquilha: \#{nao}"
 puts "dupla: ##{"x"}"
 puts "um # solto"
-puts 'simples: #{nao} \n e \' e \'
+puts 'simples: #{nao} \n e \' e fim'
 puts "junta \
 linhas"
 puts "UTF-8: ação ✓"
