@@ -78,10 +78,38 @@ void emitir_programa(const char *corpo) {
 /* ---- Issues 2 a 23: stubs ----
  * Troque o corpo e ajuste a assinatura na issue correspondente. */
 
-/* Issue 2 */
-char *gerar_saida(void) { return NULL; }
-char *gerar_string(void) { return NULL; }
-char *gerar_interpolacao(void) { return NULL; }
+/* ---- Issue 2: strings e saída ---- */
+
+/* escapa texto cru para dentro de uma template literal JS (`...`) */
+static char *escapar_texto(const char *t) {
+    char *r = malloc(strlen(t) * 2 + 1);
+    size_t pos = 0;
+    for (; *t; t++) {
+        switch (*t) {
+            case '\\': case '`': case '$': r[pos++] = '\\'; r[pos++] = *t; break;
+            case '\n': r[pos++] = '\\'; r[pos++] = 'n'; break;
+            case '\r': r[pos++] = '\\'; r[pos++] = 'r'; break;
+            default:   r[pos++] = *t;
+        }
+    }
+    r[pos] = '\0';
+    return r;
+}
+
+/* puts "a", "b"  ->  rbPuts(`a`, `b`)   (args NULL = sem argumentos) */
+char *gerar_saida(const char *funcao, const char *args) {
+    return formatar("%s(%s)", funcao, args ? args : "");
+}
+
+/* corpo já escapado -> template literal */
+char *gerar_string(const char *corpo) {
+    return formatar("`%s`", corpo);
+}
+
+/* #{expr}  ->  ${rbToS(expr)} */
+char *gerar_interpolacao(const char *expr) {
+    return formatar("${rbToS(%s)}", expr);
+}
 
 /* Issue 3 */
 char *gerar_numero(void) { return NULL; }
@@ -285,6 +313,7 @@ char *gerar_var_classe(void) { return NULL; }
 %start programa
 
 %type <str> comandos comando
+%type <str> saida nome_saida argumentos string partes_string
 
 
 %%
@@ -307,10 +336,52 @@ comandos : /* vazio */
  * as suas alternativas (ex.: comando : expressao FIMDELINHA). */
 comando  : FIMDELINHA
              { $$ = strdup(""); }
+         | saida FIMDELINHA
+             { $$ = formatar("%s;\n", $1); free($1); }
          ;
 
 /* ---- Issue 2: Strings e saída ----
  * regras: saida, string, partes_string, argumentos */
+
+saida    : nome_saida
+             { $$ = gerar_saida($1, NULL); free($1); }
+         | nome_saida argumentos
+             { $$ = gerar_saida($1, $2); free($1); free($2); }
+         | nome_saida ABRE_PAR FECHA_PAR
+             { $$ = gerar_saida($1, NULL); free($1); }
+         | nome_saida ABRE_PAR argumentos FECHA_PAR
+             { $$ = gerar_saida($1, $3); free($1); free($3); }
+         ;
+
+/* nome da função do runtime para puts, print e p */
+nome_saida : PUTS  { $$ = strdup("rbPuts"); }
+           | PRINT { $$ = strdup("rbPrint"); }
+           | P     { $$ = strdup("rbP"); }
+           ;
+
+argumentos : string
+           | argumentos VIRGULA string
+               { $$ = formatar("%s, %s", $1, $3); free($1); free($3); }
+           ;
+
+string   : STRING
+             { char *t = escapar_texto($1);
+               $$ = gerar_string(t); free(t); free($1); }
+         | STRING_INICIO partes_string STRING_FIM
+             { $$ = gerar_string($2); free($2); }
+         ;
+
+/* Dentro de #{ } só cabe uma string por enquanto: expressões (issue 3)
+ * e variáveis (issue 4) trocam `string` por `expressao` aqui. */
+partes_string : /* vazio */
+                  { $$ = strdup(""); }
+              | partes_string STRING_MEIO
+                  { char *t = escapar_texto($2);
+                    $$ = juntar($1, t); free(t); free($1); free($2); }
+              | partes_string INTERP_INICIO string INTERP_FIM
+                  { char *i = gerar_interpolacao($3);
+                    $$ = juntar($1, i); free(i); free($1); free($3); }
+              ;
 
 /* ---- Issue 3: Aritmética ----
  * regras: expressao, primario */

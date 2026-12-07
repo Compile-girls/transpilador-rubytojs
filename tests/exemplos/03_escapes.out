@@ -1,0 +1,12 @@
+tab:	fim
+linha1
+linha2
+barra: \
+aspas: "x"
+cerquilha: #{nao}
+dupla: #x
+um # solto
+simples: #{nao} \n e ' e fim
+junta linhas
+UTF-8: ação ✓
+js: $ ${x} `crase`

@@ -1,0 +1,5 @@
+puts "a#{"b"}c"
+puts "#{"x"}#{'y'}"
+puts "olá #{"mundo #{"!"}"}"
+puts "#{ "espaços" }"
+print "fim: #{"ok"}\n"
