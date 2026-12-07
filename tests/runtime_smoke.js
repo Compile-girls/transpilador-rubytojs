@@ -21,6 +21,13 @@ t('divisão por zero (int)', () => assert.throws(() => rbDividir(1, 0), /divided
 t('float / 0 = Infinity', () => assert.strictEqual(s(rbDividir(rbFloat(1), 0)), 'Infinity'));
 t('resto com negativos', () => { assert.strictEqual(rbResto(-7, 3), 2); assert.strictEqual(rbResto(7, -3), -2); });
 t("'%.2f' % x", () => assert.strictEqual(rbResto('%.2f', 3.14159), '3.14'));
+t('resto de Float (fmod, sinal do divisor)', () => { assert.strictEqual(s(rbResto(1, rbFloat(0.1))), '0.09999999999999995'); assert.strictEqual(s(rbResto(rbFloat(7.5), 2)), '1.5'); assert.strictEqual(s(rbResto(rbFloat(-7.5), 2)), '0.5'); assert.strictEqual(s(rbResto(10, rbFloat(3))), '1.0'); });
+t('divisão: Integer x Float', () => { assert.strictEqual(rbDividir(17, 5), 3); assert.strictEqual(s(rbDividir(17, rbFloat(5))), '3.4'); assert.strictEqual(s(rbDividir(6, rbFloat(2))), '3.0'); });
+t('multiplicar: Integer x Float', () => { assert.strictEqual(rt.rbMultiplicar(3, 4), 12); assert.strictEqual(s(rt.rbMultiplicar(3, rbFloat(1.5))), '4.5'); assert.strictEqual(s(rt.rbMultiplicar(rbFloat(2), 3)), '6.0'); });
+t('multiplicar: String * Integer', () => { assert.strictEqual(rt.rbMultiplicar('-', 3), '---'); assert.strictEqual(rt.rbMultiplicar('ab', 0), ''); assert.throws(() => rt.rbMultiplicar('a', -1), /negative argument/); assert.throws(() => rt.rbMultiplicar(1, 'a'), /String can't be coerced into Integer/); });
+t('potência', () => { assert.strictEqual(rt.rbPotencia(2, 10), 1024); assert.strictEqual(rt.rbPotencia(2, rt.rbPotencia(3, 2)), 512); assert.strictEqual(s(rt.rbPotencia(2, rbFloat(3))), '8.0'); assert.strictEqual(s(rt.rbPotencia(rbFloat(2), 3)), '8.0'); assert.strictEqual(s(rt.rbPotencia(2, -1)), '0.5'); });
+t('menos unário mantém o tipo', () => { assert.strictEqual(rt.rbNegar(5), -5); assert.strictEqual(s(rt.rbNegar(rbFloat(200))), '-200.0'); assert.strictEqual(s(rt.rbNegar(rt.rbNegar(rbFloat(2.5)))), '2.5'); assert.throws(() => rt.rbNegar(null), /undefined method '-@'/); });
+t('+ e - com Float (rbSomarOp, rbSubtrairOp)', () => { assert.strictEqual(s(rt.rbSomarOp(rbFloat(2.5), rbFloat(2.5))), '5.0'); assert.strictEqual(s(rt.rbSubtrairOp(rbFloat(5), 5)), '0.0'); assert.strictEqual(rt.rbSomarOp(2, 3), 5); });
 // issue 5
 t('class', () => { assert.strictEqual(s(rbClasse(150)), 'Integer'); assert.strictEqual(s(rbClasse(rbFloat(150.75))), 'Float'); assert.strictEqual(s(rbClasse(null)), 'NilClass'); });
 t('inspect', () => { assert.strictEqual(rbInspect(['a', rbSimbolo('b'), null]), '["a", :b, nil]'); assert.strictEqual(rbInspect(RbHash.de([[rbSimbolo('a'), 1], ['k', 2]])), '{a: 1, "k" => 2}'); });
@@ -73,7 +80,7 @@ t('ancestors', () => { class MeuErro extends rt.StandardError {} assert.deepStri
   process.stdout.write = antes;
   t('puts/print/p', () => assert.strictEqual(buf, '\na\n1\n2\n\nx1"s"\n2.0\n'));
   // exports: tudo que o MAPA lista existe
-  const lista = 'rbPuts rbPrint rbP rbToS RbFloat rbFloat rbDividir rbResto RbSimbolo rbSimbolo rbInspect rbClasse rbVerdadeiro rbIgual rbCasa RbHash rbIndice rbDefinirIndice rbPrimeiro rbTamanho rbJuntar rbInserir rbIncluir rbRemover rbDup rbTomar RbRange rbCobre rbEntre rbVazio rbCada rbMapear rbSelecionar rbRejeitar rbContar rbSomar rbShift rbFormat rbMax rbGets rbChomp rbStrip rbSplit rbParaI rbParaF rbDowncase rbUpcase rbTr rbBlocoSimbolo rbMetodo rbHashComPadrao rbSomarOp rbSubtrairOp ArgumentError RbTypeError rbConverterFloat RuntimeError StandardError rbAncestrais RbFiber RbThread rbSleep rbRelogio RbMutex RbTarefa rbAsync rbVezes RbRactor rbStdin'.split(' ');
+  const lista = 'rbPuts rbPrint rbP rbToS RbFloat rbFloat rbDividir rbResto rbMultiplicar rbPotencia rbNegar RbSimbolo rbSimbolo rbInspect rbClasse rbVerdadeiro rbIgual rbCasa RbHash rbIndice rbDefinirIndice rbPrimeiro rbTamanho rbJuntar rbInserir rbIncluir rbRemover rbDup rbTomar RbRange rbCobre rbEntre rbVazio rbCada rbMapear rbSelecionar rbRejeitar rbContar rbSomar rbShift rbFormat rbMax rbGets rbChomp rbStrip rbSplit rbParaI rbParaF rbDowncase rbUpcase rbTr rbBlocoSimbolo rbMetodo rbHashComPadrao rbSomarOp rbSubtrairOp ArgumentError RbTypeError rbConverterFloat RuntimeError StandardError rbAncestrais RbFiber RbThread rbSleep rbRelogio RbMutex RbTarefa rbAsync rbVezes RbRactor rbStdin'.split(' ');
   t('exports completos', () => { const falta = lista.filter((n) => !(n in rt)); assert.deepStrictEqual(falta, []); });
   console.log(process.exitCode ? 'COM FALHAS' : 'OK: ' + ok + ' verificações');
 })();

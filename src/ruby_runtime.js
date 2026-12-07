@@ -3,7 +3,7 @@
 //
 // Seções por issue (procure por "Issue N"). Cada item é uma função rbXxx
 // ou classe RbXxx. Métodos chamados por nome entram na tabela rbMetodos.
-// Pendências: Float x Integer (ver RbFloat) e estratégia assíncrona (issues 18 a 22).
+// Pendência: estratégia assíncrona (issues 18 a 22).
 //
 // Testar: node tests/runtime_smoke.js
 
@@ -73,10 +73,11 @@ function rbP(...args) {
 }
 
 // ---- Issue 3: Aritmética ----
-// DECISÃO PENDENTE (ponto 1): Float é um objeto RbFloat. Literais decimais
-// viram rbFloat(200.0) e imprimem "200.0". Limite conhecido: + - * ** entre
-// RbFloat devolvem number JS (perdem o "ser Float"); a Clara decide se o
-// gerar_binario passa a chamar um helper para somar/multiplicar.
+// Float é um objeto RbFloat (ponto 1): literais decimais viram rbFloat(200.0)
+// e imprimem "200.0". Para o Float não se perder nas contas, o gerar_binario
+// sempre chama uma função do runtime: rbSomarOp, rbSubtrairOp (issue 14),
+// rbMultiplicar, rbDividir, rbResto e rbPotencia; o menos unário chama rbNegar.
+// Regra: se um dos lados é Float o resultado é Float; senão é Integer (number).
 class RbFloat {
   constructor(v) { this.v = v; }
   valueOf() { return this.v; }
@@ -97,9 +98,42 @@ function rbDividir(a, b) {
 function rbResto(a, b) {
   if (typeof a === 'string') return rbFormat(a, ...(Array.isArray(b) ? b : [b])); // '%.2f' % x
   const x = _n(a), y = _n(b);
-  if (_ehFloat(a) || _ehFloat(b)) return new RbFloat(x - y * Math.floor(x / y));
+  if (_ehFloat(a) || _ehFloat(b)) { // fmod + ajuste de sinal, como o Ruby: 1 % 0.1 = 0.09999999999999995
+    let m = x % y;
+    if (m !== 0 && (m < 0) !== (y < 0)) m += y;
+    return new RbFloat(m);
+  }
   if (y === 0) throw new ZeroDivisionError('divided by 0');
   return ((x % y) + y) % y; // sinal do divisor: -7 % 3 = 2
+}
+
+function rbMultiplicar(a, b) {
+  if (_ehNumero(a) && _ehNumero(b)) {
+    const r = _n(a) * _n(b);
+    return _ehFloat(a) || _ehFloat(b) ? new RbFloat(r) : r;
+  }
+  if (typeof a === 'string' && typeof b === 'number') { // "-" * 20
+    if (b < 0) throw new ArgumentError('negative argument');
+    return a.repeat(b);
+  }
+  if (typeof a === 'string') throw new RbTypeError('no implicit conversion of ' + rbToS(rbClasse(b)) + ' into Integer');
+  if (_ehNumero(a)) throw new RbTypeError(rbToS(rbClasse(b)) + " can't be coerced into " + rbToS(rbClasse(a)));
+  throw new StandardError("undefined method '*' for " + rbInspect(a));
+}
+function rbPotencia(a, b) { // a ** b
+  if (!_ehNumero(a) || !_ehNumero(b)) {
+    if (_ehNumero(a)) throw new RbTypeError(rbToS(rbClasse(b)) + " can't be coerced into " + rbToS(rbClasse(a)));
+    throw new StandardError("undefined method '**' for " + rbInspect(a));
+  }
+  const r = Math.pow(_n(a), _n(b));
+  // Integer ** Integer (expoente >= 0) é Integer. Com expoente negativo o Ruby
+  // devolve Racional (2 ** -1 = (1/2)); aqui sai Float (0.5).
+  return _ehFloat(a) || _ehFloat(b) || _n(b) < 0 ? new RbFloat(r) : r;
+}
+function rbNegar(x) { // -x
+  if (x instanceof RbFloat) return new RbFloat(-x.v);
+  if (typeof x === 'number') return -x;
+  throw new StandardError("undefined method '-@' for " + rbInspect(x));
 }
 
 // ---- Issue 5: Tipos e valores ----
@@ -561,7 +595,7 @@ module.exports = {
   // issue 2
   rbPuts, rbPrint, rbP, rbToS,
   // issue 3
-  RbFloat, rbFloat, rbDividir, rbResto,
+  RbFloat, rbFloat, rbDividir, rbResto, rbMultiplicar, rbPotencia, rbNegar,
   // issue 5
   RbSimbolo, rbSimbolo, rbInspect, rbClasse,
   // issue 6
