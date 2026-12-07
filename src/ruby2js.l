@@ -24,6 +24,22 @@ int aninhamento = 0;          /* profundidade de ( [ { abertos */
 
 #define DEVOLVE(t) do { ultimo = (t); return (t); } while (0)
 
+/* ---- strings (issue 2) ---- */
+
+/* pedaço de texto dentro de "..." (escapes já resolvidos) */
+#define TEXTO(s) do { yylval.str = strdup(s); DEVOLVE(STRING_MEIO); } while (0)
+
+/* conteúdo de 'texto': tira as aspas e trata só \\ e \' */
+static char *texto_aspas_simples(const char *t, int n) {
+    char *r = malloc((size_t)n), *w = r;
+    for (int i = 1; i < n - 1; i++) {
+        if (t[i] == '\\' && (t[i + 1] == '\\' || t[i + 1] == '\'')) i++;
+        *w++ = t[i];
+    }
+    *w = '\0';
+    return r;
+}
+
 /* Depois destes tokens a quebra de linha NÃO termina o comando */
 static int continua_linha(int t) {
     switch (t) {
@@ -39,9 +55,11 @@ static int continua_linha(int t) {
 }
 %}
 
-%option noyywrap nounput noinput yylineno
+%option noyywrap nounput noinput noyy_top_state yylineno stack
 
-/* estados: STRING dentro de "...", INTERP dentro de #{ }, METODO depois de "." */
+/* estados: STRING dentro de "...", INTERP dentro de #{ }, METODO depois de "."
+ * STRING e INTERP se empilham (yy_push_state / yy_pop_state): uma string pode
+ * ter #{ } e, dentro dele, outra string, e assim por diante. */
 %x STRING
 %x INTERP
 %s METODO
@@ -81,7 +99,7 @@ ESPACO      [ \t]
 ")"            { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_PAR); }
 ","            { DEVOLVE(VIRGULA); }
 
-<<EOF>>        {
+<INITIAL,METODO><<EOF>> {
                  /* fecha o último comando (se faltou \n) e devolve
                   * FIMARQUIVO uma única vez; depois encerra (0) */
                  if (fim_enviado) yyterminate();
@@ -93,6 +111,42 @@ ESPACO      [ \t]
   /* ---- Issue 2: Strings e saída ----
    * tokens: PUTS, PRINT, P, STRING, STRING_INICIO, INTERP_INICIO,
    *   INTERP_FIM, STRING_MEIO, STRING_FIM */
+
+"puts"         { DEVOLVE(PUTS); }
+"print"        { DEVOLVE(PRINT); }
+"p"            { DEVOLVE(P); }
+
+  /* 'aspas simples': uma peça só, sem interpolação */
+<INITIAL,INTERP>'([^'\\]|\\(.|\n))*' {
+                 yylval.str = texto_aspas_simples(yytext, yyleng);
+                 DEVOLVE(STRING);
+               }
+
+  /* "aspas duplas": STRING_INICIO, pedaços de texto e #{ }, STRING_FIM */
+<INITIAL,INTERP>\" { yy_push_state(STRING); DEVOLVE(STRING_INICIO); }
+
+<STRING>\"        { yy_pop_state(); DEVOLVE(STRING_FIM); }
+<STRING>"#{"      { yy_push_state(INTERP); DEVOLVE(INTERP_INICIO); }
+<STRING>\\n       { TEXTO("\n"); }
+<STRING>\\t       { TEXTO("\t"); }
+<STRING>\\\\      { TEXTO("\\"); }
+<STRING>\\\"      { TEXTO("\""); }
+<STRING>\\#       { TEXTO("#"); }
+<STRING>\\\r?\n   { /* \ no fim da linha: junta com a próxima */ }
+<STRING>\\(.|\n)  { TEXTO(yytext + 1); /* escape desconhecido: só o caractere */ }
+<STRING>#         { TEXTO("#"); /* cerquilha que não abre interpolação */ }
+<STRING>[^"\\#]+  { TEXTO(yytext); /* texto comum; bytes UTF-8 (>127) entram aqui */ }
+
+  /* dentro de #{ }: espaços e quebras ignorados; } volta para a string */
+<INTERP>[ \t\r\n]+ { /* ignorado */ }
+<INTERP>"}"       { yy_pop_state(); DEVOLVE(INTERP_FIM); }
+
+<STRING,INTERP><<EOF>> {
+                 fprintf(stderr, "erro léxico na linha %d: string não terminada\n", yylineno);
+                 BEGIN(INITIAL);
+                 yylval.str = strdup("");
+                 DEVOLVE(ERRO_LEXICO);
+               }
 
   /* ---- Issue 3: Aritmética ----
    * tokens: NUMERO_INTEIRO, NUMERO_DECIMAL, MAIS, MENOS, VEZES, DIVIDIDO,
@@ -147,7 +201,7 @@ ESPACO      [ \t]
    * Num empate de tamanho o Flex usa a regra que aparece primeiro; se esta
    * viesse antes, venceria os tokens de um caractere (+, -, *, ...). */
 
-.              {
+<INITIAL,METODO,INTERP>. {
                  fprintf(stderr, "erro léxico na linha %d: caractere inesperado '%s'\n",
                          yylineno, yytext);
                  yylval.str = strdup(yytext);
