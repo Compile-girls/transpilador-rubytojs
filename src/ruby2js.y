@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <ctype.h>
 
 extern int yylex(void);
 extern int yylineno;
@@ -151,13 +152,180 @@ char *gerar_agrupamento(const char *expr) {
     return formatar("(%s)", expr);
 }
 
-/* Issue 4 */
-char *gerar_atribuicao(void) { return NULL; }
-char *gerar_atribuicao_composta(void) { return NULL; }
-char *declarar_variavel(void) { return NULL; }
-char *variavel_declarada(void) { return NULL; }
-char *abrir_escopo(void) { return NULL; }
-char *fechar_escopo(void) { return NULL; }
+/* ---- Issue 4: variáveis, atribuições e escopo ---- */
+
+/* Como o Ruby e o JS tratam variáveis é diferente:
+ *   Ruby: x = 1 cria a variável sem avisar; if e while NÃO criam escopo;
+ *         só def e blocos (do |x| ... end) criam.
+ *   JS:   precisa de let/const na primeira vez; { } cria escopo.
+ * Por isso o transpilador guarda uma PILHA DE ESCOPOS com os nomes já
+ * declarados. Na primeira atribuição sai "let x = ...", nas seguintes só "x = ...". */
+
+#define MAX_ESCOPOS   64
+#define ESCOPO_BLOCO  0   /* do |x| ... end: enxerga as variáveis de fora */
+#define ESCOPO_METODO 1   /* def: NÃO enxerga as variáveis de fora        */
+
+typedef struct {
+    char **nomes;        /* variáveis declaradas neste escopo */
+    int    n_nomes;
+    int    isolado;      /* ESCOPO_METODO = 1: a busca para aqui */
+    int    profundidade; /* quantos if/while/begin estão abertos aqui dentro */
+    char **pendentes;    /* variáveis criadas dentro de if/while/begin: o let
+                            delas tem que sair ANTES do bloco mais externo */
+    int    n_pendentes;
+} Escopo;
+
+static Escopo escopos[MAX_ESCOPOS];   /* escopos[0] é o programa inteiro */
+static int topo = 0;                  /* índice do escopo atual */
+
+static int lista_tem(char **lista, int n, const char *nome) {
+    for (int i = 0; i < n; i++)
+        if (strcmp(lista[i], nome) == 0) return 1;
+    return 0;
+}
+
+static void lista_add(char ***lista, int *n, const char *nome) {
+    *lista = realloc(*lista, sizeof(char *) * (size_t)(*n + 1));
+    (*lista)[(*n)++] = strdup(nome);
+}
+
+static void lista_limpar(char ***lista, int *n) {
+    for (int i = 0; i < *n; i++) free((*lista)[i]);
+    free(*lista);
+    *lista = NULL;
+    *n = 0;
+}
+
+/* abre um escopo novo: use ESCOPO_METODO ao entrar num def e ESCOPO_BLOCO ao
+ * entrar num bloco do |x| ... end */
+void abrir_escopo(int isolado) {
+    if (topo + 1 >= MAX_ESCOPOS) {
+        fprintf(stderr, "erro: escopos aninhados demais (máximo %d)\n", MAX_ESCOPOS);
+        exit(1);
+    }
+    topo++;
+    memset(&escopos[topo], 0, sizeof(Escopo));
+    escopos[topo].isolado = isolado;
+}
+
+/* fecha o escopo atual: as variáveis dele deixam de existir */
+void fechar_escopo(void) {
+    if (topo == 0) return;
+    lista_limpar(&escopos[topo].nomes, &escopos[topo].n_nomes);
+    lista_limpar(&escopos[topo].pendentes, &escopos[topo].n_pendentes);
+    topo--;
+}
+
+/* anota que o nome existe no escopo atual (use também para os parâmetros
+ * de def e de bloco, logo depois de abrir_escopo) */
+void declarar_variavel(const char *nome) {
+    if (!lista_tem(escopos[topo].nomes, escopos[topo].n_nomes, nome))
+        lista_add(&escopos[topo].nomes, &escopos[topo].n_nomes, nome);
+}
+
+/* 1 se o nome já foi declarado e é visível daqui. A busca sobe do escopo
+ * atual para os de fora e para ao passar por um def. Constantes (maiúscula)
+ * são sempre visíveis, como no Ruby. */
+int variavel_declarada(const char *nome) {
+    int constante = isupper((unsigned char)nome[0]);
+    for (int i = topo; i >= 0; i--) {
+        if (lista_tem(escopos[i].nomes, escopos[i].n_nomes, nome)) return 1;
+        if (escopos[i].isolado && !constante) break;
+    }
+    return 0;
+}
+
+/* Chame abrir_bloco_js() ao ENTRAR no corpo de um if/while/begin (que viram
+ * { } no JS mas não são escopo no Ruby) e fechar_bloco_js() ao SAIR.
+ * fechar_bloco_js() devolve o texto "let a, b;\n" com as variáveis criadas lá
+ * dentro; ao terminar o bloco mais externo, ponha esse texto ANTES dele
+ * (e dê free). Se nenhuma variável foi criada, devolve "". */
+void abrir_bloco_js(void) {
+    escopos[topo].profundidade++;
+}
+
+char *fechar_bloco_js(void) {
+    Escopo *e = &escopos[topo];
+    if (e->profundidade > 0) e->profundidade--;
+    if (e->profundidade > 0 || e->n_pendentes == 0) return strdup("");
+    char *lista = strdup("");
+    for (int i = 0; i < e->n_pendentes; i++) {
+        char *a = juntar(lista, i > 0 ? ", " : "");
+        char *b = juntar(a, e->pendentes[i]);
+        free(lista); free(a);
+        lista = b;
+    }
+    char *r = formatar("let %s;\n", lista);
+    free(lista);
+    lista_limpar(&e->pendentes, &e->n_pendentes);
+    return r;
+}
+
+/* Palavras que o Ruby aceita como nome de variável mas o JS não (var, new...).
+ * Ganham um _ no fim: var -> var_ */
+static char *nome_js(const char *nome) {
+    static const char *reservadas[] = {
+        "var", "new", "function", "delete", "typeof", "void", "this", "null",
+        "undefined", "default", "switch", "const", "let", "static", "export",
+        "import", "with", "await", "arguments", "eval", "enum", "extends",
+        "finally", "catch", "try", "throw", "instanceof", "debugger", "continue",
+        "package", "private", "protected", "public", "interface", "implements",
+        NULL
+    };
+    for (int i = 0; reservadas[i]; i++)
+        if (strcmp(nome, reservadas[i]) == 0) return formatar("%s_", nome);
+    return strdup(nome);
+}
+
+/* uso de uma variável dentro de uma expressão */
+char *gerar_variavel(const char *nome) {
+    return nome_js(nome);
+}
+
+/* nome = expr
+ *   1ª vez: let nome = expr   (CONSTANTE vira const nome = expr)
+ *   depois: nome = expr
+ *   1ª vez dentro de if/while/begin: sai só "nome = expr" e o nome vai para a
+ *   lista de pendentes; o "let nome;" é posto antes do bloco por fechar_bloco_js() */
+char *gerar_atribuicao(const char *nome, const char *expr) {
+    char *js = nome_js(nome);
+    char *r;
+    if (variavel_declarada(nome)) {
+        r = formatar("%s = %s", js, expr);
+    } else {
+        declarar_variavel(nome);
+        if (escopos[topo].profundidade > 0) {
+            lista_add(&escopos[topo].pendentes, &escopos[topo].n_pendentes, js);
+            r = formatar("%s = %s", js, expr);
+        } else if (isupper((unsigned char)nome[0])) {
+            r = formatar("const %s = %s", js, expr);
+        } else {
+            r = formatar("let %s = %s", js, expr);
+        }
+    }
+    free(js);
+    return r;
+}
+
+/* nome += expr  ->  nome = rbSomarOp(nome, expr)
+ * nome -= expr  ->  nome = rbSubtrairOp(nome, expr)
+ * Usa as funções do runtime para somar texto, decimal e vetor como no Ruby.
+ * Se o nome ainda não existe, o Ruby também dá erro (nil não soma): aqui
+ * sai "let nome = rbSomarOp(null, expr)" e o runtime lança o erro. */
+char *gerar_atribuicao_composta(const char *nome, const char *op, const char *expr) {
+    const char *funcao = strcmp(op, "+") == 0 ? "rbSomarOp" : "rbSubtrairOp";
+    char *js = nome_js(nome);
+    char *r;
+    if (variavel_declarada(nome)) {
+        r = formatar("%s = %s(%s, %s)", js, funcao, js, expr);
+    } else {
+        char *valor = formatar("%s(null, %s)", funcao, expr);
+        r = gerar_atribuicao(nome, valor);
+        free(valor);
+    }
+    free(js);
+    return r;
+}
 
 /* Issue 5 */
 char *gerar_booleano(void) { return NULL; }
@@ -360,6 +528,7 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> comandos comando
 %type <str> saida nome_saida argumentos string partes_string
 %type <str> expressao primario
+%type <str> atribuicao alvo
 
 
 %%
@@ -383,6 +552,8 @@ comandos : /* vazio */
 comando  : FIMDELINHA
              { $$ = strdup(""); }
          | saida FIMDELINHA
+             { $$ = formatar("%s;\n", $1); free($1); }
+        | atribuicao FIMDELINHA
              { $$ = formatar("%s;\n", $1); free($1); }
          | expressao FIMDELINHA
              { $$ = formatar("%s;\n", $1); free($1); }
@@ -459,10 +630,28 @@ primario  : NUMERO_INTEIRO
           | ABRE_PAR expressao FECHA_PAR
               { $$ = gerar_agrupamento($2); free($2); }
           | string
+          | IDENTIFICADOR
+              { $$ = gerar_variavel($1); free($1); }
+          | CONSTANTE
+              { $$ = gerar_variavel($1); free($1); }
           ;
 
 /* ---- Issue 4: Variáveis e atribuições ----
- * regras: atribuicao, alvo */
+ * regras: atribuicao, alvo
+ * (o uso de uma variável numa expressão é IDENTIFICADOR/CONSTANTE em primario) */
+
+atribuicao : alvo IGUAL expressao
+               { $$ = gerar_atribuicao($1, $3); free($1); free($3); }
+           | alvo MAIS_IGUAL expressao
+               { $$ = gerar_atribuicao_composta($1, "+", $3); free($1); free($3); }
+           | alvo MENOS_IGUAL expressao
+               { $$ = gerar_atribuicao_composta($1, "-", $3); free($1); free($3); }
+           ;
+
+/* o que pode ficar à esquerda do = (as issues 9 e 13 acrescentam x[i] e @x) */
+alvo       : IDENTIFICADOR
+           | CONSTANTE
+           ;
 
 /* ---- Issue 5: Tipos e valores ----
  * regras: literal */
