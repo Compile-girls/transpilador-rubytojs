@@ -111,11 +111,45 @@ char *gerar_interpolacao(const char *expr) {
     return formatar("${rbToS(%s)}", expr);
 }
 
-/* Issue 3 */
-char *gerar_numero(void) { return NULL; }
-char *gerar_binario(void) { return NULL; }
-char *gerar_unario(void) { return NULL; }
-char *gerar_agrupamento(void) { return NULL; }
+/* ---- Issue 3: aritmética ---- */
+
+/* literal numérico (texto já sem sublinhados, vindo do léxico):
+ *   15_000 -> 15000        inteiro vira number do JS
+ *   200.0  -> rbFloat(200.0)   decimal vira RbFloat, que imprime "200.0"
+ * Limite: inteiro acima de 2**53 perde precisão (o Ruby tem inteiro sem limite). */
+char *gerar_numero(const char *texto, int decimal) {
+    return decimal ? formatar("rbFloat(%s)", texto) : strdup(texto);
+}
+
+/* Todo operador vira chamada de função do runtime. Assim Integer x Float,
+ * divisão inteira x decimal e '%.2f' % valor ficam no runtime, e a precedência
+ * já está no aninhamento das chamadas:
+ *   10 + 5 * 2  ->  rbSomarOp(10, rbMultiplicar(5, 2))
+ * + e - usam rbSomarOp e rbSubtrairOp, que a issue 14 também usa. */
+char *gerar_binario(const char *op, const char *esq, const char *dir) {
+    const char *funcao;
+    if      (strcmp(op, "+") == 0) funcao = "rbSomarOp";
+    else if (strcmp(op, "-") == 0) funcao = "rbSubtrairOp";
+    else if (strcmp(op, "*") == 0) funcao = "rbMultiplicar";
+    else if (strcmp(op, "/") == 0) funcao = "rbDividir";
+    else if (strcmp(op, "%") == 0) funcao = "rbResto";
+    else                           funcao = "rbPotencia";   /* ** */
+    return formatar("%s(%s, %s)", funcao, esq, dir);
+}
+
+/* menos unário: -x -> rbNegar(x) (mantém Float: -200.0 imprime "-200.0").
+ * Inteiro literal sai direto: -5 -> (-5) */
+char *gerar_unario(const char *operando) {
+    if (strspn(operando, "0123456789") == strlen(operando))
+        return formatar("(-%s)", operando);
+    return formatar("rbNegar(%s)", operando);
+}
+
+/* ( expr ) -> (expr): os parênteses ficam no JS para os geradores infixos
+ * das issues 6 e 7 (&&, ||, ?:) */
+char *gerar_agrupamento(const char *expr) {
+    return formatar("(%s)", expr);
+}
 
 /* Issue 4 */
 char *gerar_atribuicao(void) { return NULL; }
@@ -300,20 +334,32 @@ char *gerar_var_classe(void) { return NULL; }
 /* Issue 23: Referências e escopos */
 %token <str> VAR_GLOBAL VAR_CLASSE
 
-/* Precedência (do mais fraco ao mais forte): descomentar nas issues 3 e 6
+/* Precedência (do mais fraco ao mais forte). A issue 6 acrescenta, ANTES de
+ * MAIS e MENOS, as linhas dos operadores lógicos e relacionais:
  *   %left  OU_LOGICO
  *   %left  E_LOGICO
  *   %right NAO_LOGICO
  *   %nonassoc IGUAL_IGUAL DIFERENTE MAIOR MENOR MAIOR_IGUAL MENOR_IGUAL
- *   %left  MAIS MENOS
- *   %left  VEZES DIVIDIDO RESTO
- *   %right ELEVADO
  */
+
+/* Conflito de `puts (1 + 2) * 3`: depois de `puts ( expressao` e com ) na
+ * frente, o ) tanto fecha a chamada puts(...) quanto o agrupamento (...).
+ * Resolvido por precedência a favor do agrupamento, que é o que o Ruby faz.
+ * Para puts(1) o resultado é o mesmo, só sai um par de parênteses a mais. */
+%precedence ARGUMENTO_UNICO   /* só para %prec (não vem do léxico) */
+%precedence FECHA_PAR
+
+%left  MAIS MENOS
+%left  VEZES DIVIDIDO RESTO
+%precedence UMENOS  /* só para %prec do menos unário (não vem do léxico):
+                        abaixo de ** e acima de * / %, como no Ruby: -2 ** 2 = -4 */
+%right ELEVADO
 
 %start programa
 
 %type <str> comandos comando
 %type <str> saida nome_saida argumentos string partes_string
+%type <str> expressao primario
 
 
 %%
@@ -338,6 +384,8 @@ comando  : FIMDELINHA
              { $$ = strdup(""); }
          | saida FIMDELINHA
              { $$ = formatar("%s;\n", $1); free($1); }
+         | expressao FIMDELINHA
+             { $$ = formatar("%s;\n", $1); free($1); }
          ;
 
 /* ---- Issue 2: Strings e saída ----
@@ -359,8 +407,8 @@ nome_saida : PUTS  { $$ = strdup("rbPuts"); }
            | P     { $$ = strdup("rbP"); }
            ;
 
-argumentos : string
-           | argumentos VIRGULA string
+argumentos : expressao %prec ARGUMENTO_UNICO
+           | argumentos VIRGULA expressao
                { $$ = formatar("%s, %s", $1, $3); free($1); free($3); }
            ;
 
@@ -371,20 +419,47 @@ string   : STRING
              { $$ = gerar_string($2); free($2); }
          ;
 
-/* Dentro de #{ } só cabe uma string por enquanto: expressões (issue 3)
- * e variáveis (issue 4) trocam `string` por `expressao` aqui. */
+/* Dentro de #{ } cabe uma expressão (issue 3). */
 partes_string : /* vazio */
                   { $$ = strdup(""); }
               | partes_string STRING_MEIO
                   { char *t = escapar_texto($2);
                     $$ = juntar($1, t); free(t); free($1); free($2); }
-              | partes_string INTERP_INICIO string INTERP_FIM
+              | partes_string INTERP_INICIO expressao INTERP_FIM
                   { char *i = gerar_interpolacao($3);
                     $$ = juntar($1, i); free(i); free($1); free($3); }
               ;
 
 /* ---- Issue 3: Aritmética ----
- * regras: expressao, primario */
+ * regras: expressao, primario
+ * A precedência vem das declarações %left/%right lá em cima. */
+
+expressao : expressao MAIS expressao
+              { $$ = gerar_binario("+", $1, $3); free($1); free($3); }
+          | expressao MENOS expressao
+              { $$ = gerar_binario("-", $1, $3); free($1); free($3); }
+          | expressao VEZES expressao
+              { $$ = gerar_binario("*", $1, $3); free($1); free($3); }
+          | expressao DIVIDIDO expressao
+              { $$ = gerar_binario("/", $1, $3); free($1); free($3); }
+          | expressao RESTO expressao
+              { $$ = gerar_binario("%", $1, $3); free($1); free($3); }
+          | expressao ELEVADO expressao
+              { $$ = gerar_binario("**", $1, $3); free($1); free($3); }
+          | MENOS expressao %prec UMENOS
+              { $$ = gerar_unario($2); free($2); }
+          | primario
+          ;
+
+/* string entra aqui para valer como operando: '%.2f' % saldo */
+primario  : NUMERO_INTEIRO
+              { $$ = gerar_numero($1, 0); free($1); }
+          | NUMERO_DECIMAL
+              { $$ = gerar_numero($1, 1); free($1); }
+          | ABRE_PAR expressao FECHA_PAR
+              { $$ = gerar_agrupamento($2); free($2); }
+          | string
+          ;
 
 /* ---- Issue 4: Variáveis e atribuições ----
  * regras: atribuicao, alvo */

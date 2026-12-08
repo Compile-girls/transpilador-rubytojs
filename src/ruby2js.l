@@ -40,6 +40,29 @@ static char *texto_aspas_simples(const char *t, int n) {
     return r;
 }
 
+/* ---- números (issue 3) ---- */
+
+/* texto de um inteiro ou decimal sem os sublinhados: 15_000 -> 15000.
+ * Inteiro com zero à esquerda é octal em Ruby (010 = 8) e o JS em modo
+ * estrito não aceita esse formato; por isso sai em decimal. Devolve NULL
+ * se o octal tem dígito 8 ou 9 (erro de sintaxe no Ruby). */
+static char *texto_numero(const char *t, int decimal) {
+    char *r = malloc(strlen(t) + 1), *w = r;
+    for (; *t; t++) if (*t != '_') *w++ = *t;
+    *w = '\0';
+    if (!decimal && r[0] == '0' && r[1] != '\0') {
+        char *fim;
+        long v = strtol(r, &fim, 8);
+        int valido = (*fim == '\0');    /* ler antes do free: fim aponta para r */
+        free(r);
+        if (!valido) return NULL;
+        char buf[32];
+        snprintf(buf, sizeof buf, "%ld", v);
+        return strdup(buf);
+    }
+    return r;
+}
+
 /* Depois destes tokens a quebra de linha NÃO termina o comando */
 static int continua_linha(int t) {
     switch (t) {
@@ -150,7 +173,41 @@ ESPACO      [ \t]
 
   /* ---- Issue 3: Aritmética ----
    * tokens: NUMERO_INTEIRO, NUMERO_DECIMAL, MAIS, MENOS, VEZES, DIVIDIDO,
-   *   RESTO, ELEVADO */
+   *   RESTO, ELEVADO
+   * Valem também dentro de #{ } (estado INTERP). O Flex escolhe o casamento
+   * mais longo: 15_000 é um número só e 2**3 vira 2, ELEVADO, 3 (** vence *).
+   * O menos NÃO faz parte do número: -5 chega como MENOS, NUMERO_INTEIRO e o
+   * menos unário é resolvido na gramática. */
+
+  /* decimal: dígitos dos dois lados do ponto (0.5, 200.0). 5. e .5 não são
+   * decimais: 5.times é INTEIRO, PONTO, ... */
+<INITIAL,INTERP>{DECIMAL} {
+                 yylval.str = texto_numero(yytext, 1);
+                 DEVOLVE(NUMERO_DECIMAL);
+               }
+
+<INITIAL,INTERP>{INTEIRO} {
+                 char *n = texto_numero(yytext, 0);
+                 if (!n) {
+                     fprintf(stderr, "erro léxico na linha %d: número octal inválido '%s'\n",
+                             yylineno, yytext);
+                     yylval.str = strdup(yytext);
+                     DEVOLVE(ERRO_LEXICO);
+                 }
+                 yylval.str = n;
+                 DEVOLVE(NUMERO_INTEIRO);
+               }
+
+<INITIAL,INTERP>"+"    { DEVOLVE(MAIS); }
+<INITIAL,INTERP>"-"    { DEVOLVE(MENOS); }
+<INITIAL,INTERP>"**"   { DEVOLVE(ELEVADO); }
+<INITIAL,INTERP>"*"    { DEVOLVE(VEZES); }
+<INITIAL,INTERP>"/"    { DEVOLVE(DIVIDIDO); }
+<INITIAL,INTERP>"%"    { DEVOLVE(RESTO); }
+
+  /* parênteses de agrupamento dentro de #{ }: ex. "#{(10 + 5) * 2}" */
+<INTERP>"("    { aninhamento++; DEVOLVE(ABRE_PAR); }
+<INTERP>")"    { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_PAR); }
 
   /* ---- Issue 4: Variáveis e atribuições ----
    * tokens: IDENTIFICADOR, CONSTANTE, IGUAL, MAIS_IGUAL, MENOS_IGUAL */
