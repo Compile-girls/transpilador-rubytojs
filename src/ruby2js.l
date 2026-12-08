@@ -92,6 +92,7 @@ DIGITO      [0-9]
 INTEIRO     {DIGITO}+(_{DIGITO}+)*
 DECIMAL     {INTEIRO}\.{INTEIRO}([eE][-+]?{DIGITO}+)?
 MINUSCULA   [a-z_]
+MAIUSCULA   [A-Z]
 IDENT_CHAR  [A-Za-z0-9_]
 ESPACO      [ \t]
 
@@ -210,7 +211,14 @@ ESPACO      [ \t]
 <INTERP>")"    { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_PAR); }
 
   /* ---- Issue 4: Variáveis e atribuições ----
-   * tokens: IDENTIFICADOR, CONSTANTE, IGUAL, MAIS_IGUAL, MENOS_IGUAL */
+   * tokens: IDENTIFICADOR, CONSTANTE, IGUAL, MAIS_IGUAL, MENOS_IGUAL
+   * Os operadores ficam aqui. As regras de IDENTIFICADOR e CONSTANTE ficam lá
+   * embaixo, logo acima da REGRA FINAL (veja o motivo no comentário de lá).
+   * O Flex escolhe o casamento mais longo: += vence + e = sozinhos. */
+
+<INITIAL,INTERP>"+="   { DEVOLVE(MAIS_IGUAL); }
+<INITIAL,INTERP>"-="   { DEVOLVE(MENOS_IGUAL); }
+<INITIAL,INTERP>"="    { DEVOLVE(IGUAL); }
 
   /* ---- Issue 5: Tipos e valores ----
    * tokens: VERDADEIRO, FALSO, NIL, SIMBOLO, PONTO */
@@ -253,6 +261,31 @@ ESPACO      [ \t]
 
   /* ---- Issue 23: Referências e escopos ----
    * tokens: VAR_GLOBAL, VAR_CLASSE */
+
+  /* ---- Issue 4: IDENTIFICADOR e CONSTANTE ----
+   * Ficam aqui embaixo DE PROPÓSITO. Palavras reservadas (if, def, end, true...)
+   * também casam com o padrão de identificador, e num empate de tamanho o Flex
+   * usa a regra que aparece primeiro. Como as regras das issues 5 a 23 ficam
+   * ACIMA deste ponto, elas vencem o empate e só o que não for palavra reservada
+   * chega aqui. Não mova estas regras para cima.
+   *
+   * IDENTIFICADOR: começa com minúscula ou _ (nomes de variáveis e métodos).
+   * CONSTANTE:     começa com maiúscula (PI, Pessoa, StandardError).
+   * empty? e block_given? são IDENTIFICADOR: o ? faz parte do nome. São regras
+   * próprias (e não um ? genérico) para não atrapalhar o ternário da issue 7. */
+
+<INITIAL,INTERP,METODO>"empty?"        { yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+<INITIAL,INTERP,METODO>"block_given?"  { yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+
+<INITIAL,INTERP,METODO>{MINUSCULA}{IDENT_CHAR}* {
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(IDENTIFICADOR);
+               }
+
+<INITIAL,INTERP,METODO>{MAIUSCULA}{IDENT_CHAR}* {
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(CONSTANTE);
+               }
 
   /* ---- REGRA FINAL (issue 1): deixe SEMPRE por último ----
    * Num empate de tamanho o Flex usa a regra que aparece primeiro; se esta
