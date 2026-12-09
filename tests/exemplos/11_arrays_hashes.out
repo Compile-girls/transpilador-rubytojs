@@ -1,0 +1,44 @@
+maçã
+uva
+nil
+maçã
+["maçã", "banana"]
+3
+3
+maçã, banana, uva
+true
+false
+["maçã", "banana"]
+["maçã", "uva", "kiwi"]
+["maçã", "banana", "uva"]
+["maçã", "pera", "uva"]
+[11, 2, 3, 4, 5]
+[]
+["azul", "verde", "roxo"]
+31
+nil
+{"ana" => 20, "bia" => 31, "caio" => 45}
+3
+true
+20
+{"bia" => 31, "caio" => 45}
+["bia", 31]
+{}
+0
+{produto: "caneta", preco: 2.5, quantidade: 3}
+caneta
+{"a" => 3, "b" => 2, "c" => 1}
+0
+{par: [2, 4], impar: [1]}
+[{produto: "lápis", quantidade: 2}, {produto: "borracha", quantidade: 1}]
+borracha
+60
+a
+b
+c
+d
+[2, 4, 6]
+bia: 31
+caio: 45
+Ana: x, y
+2

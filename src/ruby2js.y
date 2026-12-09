@@ -343,7 +343,11 @@ char *gerar_atribuicao_composta(const char *nome, const char *op, const char *ex
 /* Issue 5 */
 char *gerar_booleano(void) { return NULL; }
 char *gerar_nil(void) { return NULL; }
-char *gerar_simbolo(void) { return NULL; }
+
+/* (adiantado pela issue 9, para h[:a] e chaves a: 1) :nome -> rbSimbolo('nome') */
+char *gerar_simbolo(const char *nome) {
+    return formatar("rbSimbolo('%s')", nome);
+}
 
 /* Issue 6 */
 char *gerar_comparacao(void) { return NULL; }
@@ -364,15 +368,94 @@ char *gerar_for(void) { return NULL; }
 char *gerar_break(void) { return NULL; }
 char *gerar_next(void) { return NULL; }
 char *gerar_redo(void) { return NULL; }
-char *gerar_bloco(void) { return NULL; }
 
-/* Issue 9 */
-char *gerar_vetor(void) { return NULL; }
-char *gerar_hash(void) { return NULL; }
-char *gerar_par(void) { return NULL; }
-char *gerar_indexacao(void) { return NULL; }
-char *gerar_atribuicao_indice(void) { return NULL; }
-char *gerar_insercao(void) { return NULL; }
+char *aplicar_retorno_implicito(const char *corpo);   /* issue 11 */
+char *indentar(const char *texto);
+
+/* (adiantado pela issue 9) bloco do |x| ... end ou { |x| ... } -> arrow function
+ * com retorno implícito (map e select usam o valor do bloco):
+ *   do |k, v| puts k end  ->  (k, v) => {\n  return rbPuts(k);\n}
+ * O escopo do bloco (ESCOPO_BLOCO) é aberto pela gramática antes dos
+ * parâmetros. Chame logo depois de reduzir o corpo. */
+char *gerar_bloco(const char *params, const char *corpo) {
+    char *c = aplicar_retorno_implicito(corpo);
+    char *r;
+    if (!*c) {
+        r = formatar("(%s) => {}", params);
+    } else {
+        char *ind = indentar(c);
+        r = formatar("(%s) => {\n%s}", params, ind);
+        free(ind);
+    }
+    free(c);
+    return r;
+}
+
+/* ---- Issue 9: arrays e hashes ----
+ * Arrays são Array do JS; hashes são RbHash do runtime (chave pode ser
+ * símbolo, string, número...; mantém a ordem; tem valor padrão).
+ *   [1, 2]            ->  [1, 2]
+ *   %w[a b]           ->  [`a`, `b`]
+ *   {a: 1, "b" => 2}  ->  RbHash.de([[rbSimbolo('a'), 1], [`b`, 2]])
+ *   {}                ->  new RbHash()
+ *   Hash.new(0)       ->  new RbHash(0)            (veja gerar_chamada_metodo)
+ *   x[i]              ->  rbIndice(x, i)
+ *   x[i] = v          ->  rbDefinirIndice(x, i, v)
+ *   x[i] += v         ->  rbDefinirIndice(x, i, rbSomarOp(rbIndice(x, i), v))
+ *   a << b            ->  rbInserir(a, b)
+ * Os métodos (first, size, join, include?...) passam por rbChamar e a
+ * tabela rbMetodos do runtime. */
+
+/* itens já separados por vírgula (NULL = vazio) */
+char *gerar_vetor(const char *itens) {
+    return formatar("[%s]", itens ? itens : "");
+}
+
+/* %w[a b c]: separa o texto nos espaços e quebras de linha */
+char *gerar_vetor_palavras(const char *texto) {
+    char *copia = strdup(texto), *itens = strdup("");
+    for (char *p = strtok(copia, " \t\r\n"); p; p = strtok(NULL, " \t\r\n")) {
+        char *esc = escapar_texto(p);
+        char *t = formatar("%s%s`%s`", itens, *itens ? ", " : "", esc);
+        free(esc); free(itens);
+        itens = t;
+    }
+    free(copia);
+    char *r = gerar_vetor(itens);
+    free(itens);
+    return r;
+}
+
+/* chave => valor -> [chave, valor] */
+char *gerar_par(const char *chave, const char *valor) {
+    return formatar("[%s, %s]", chave, valor);
+}
+
+/* pares já separados por vírgula (NULL = hash vazio) */
+char *gerar_hash(const char *pares) {
+    if (!pares) return strdup("new RbHash()");
+    return formatar("RbHash.de([%s])", pares);
+}
+
+char *gerar_indexacao(const char *alvo, const char *indice) {
+    return formatar("rbIndice(%s, %s)", alvo, indice);
+}
+
+/* op: "=" ou "+" / "-" (para += e -=) */
+char *gerar_atribuicao_indice(const char *alvo, const char *indice, const char *op,
+                              const char *expr) {
+    if (strcmp(op, "=") == 0)
+        return formatar("rbDefinirIndice(%s, %s, %s)", alvo, indice, expr);
+    char *atual = gerar_indexacao(alvo, indice);
+    char *novo = gerar_binario(op, atual, expr);
+    char *r = formatar("rbDefinirIndice(%s, %s, %s)", alvo, indice, novo);
+    free(atual); free(novo);
+    return r;
+}
+
+char *gerar_insercao(const char *alvo, const char *valor) {
+    return formatar("rbInserir(%s, %s)", alvo, valor);
+}
 
 /* Issue 10 */
 char *gerar_intervalo(void) { return NULL; }
@@ -388,12 +471,25 @@ char *gerar_new(const char *classe, const char *args);   /* issue 13 */
  *                      método do objeto e a tabela rbMetodos)
  *   self.nome      ->  rbChamar(this, 'nome')  (também via rbChamar: self.class
  *                      e self.to_s vêm de rbMetodos, não existem em this)
- * args NULL = sem argumentos. */
-char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args) {
+ *   obj.each do |x| ... end  ->  rbChamar(obj, 'each', (x) => {...})
+ *                      (issue 9: o bloco vai como último argumento)
+ *   Hash.new(0)    ->  new RbHash(0)
+ *   Hash.new { |h, k| ... }  ->  rbHashComPadrao((h, k) => {...})
+ * args e bloco NULL = não tem. */
+char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args,
+                           const char *bloco) {
     if (!args) args = "";
+    if (strcmp(nome, "new") == 0 && strcmp(alvo, "Hash") == 0) {
+        if (bloco) return formatar("rbHashComPadrao(%s)", bloco);
+        return formatar("new RbHash(%s)", args);
+    }
     if (strcmp(nome, "new") == 0) return gerar_new(alvo, args);
-    if (*args) return formatar("rbChamar(%s, '%s', %s)", alvo, nome, args);
-    return formatar("rbChamar(%s, '%s')", alvo, nome);
+    char *todos = !bloco ? strdup(args)
+                : *args  ? formatar("%s, %s", args, bloco) : strdup(bloco);
+    char *r = *todos ? formatar("rbChamar(%s, '%s', %s)", alvo, nome, todos)
+                     : formatar("rbChamar(%s, '%s')", alvo, nome);
+    free(todos);
+    return r;
 }
 
 /* Issue 11 */
@@ -738,6 +834,8 @@ char *gerar_var_classe(void) { return NULL; }
 %precedence ARGUMENTO_UNICO   /* só para %prec (não vem do léxico) */
 %precedence FECHA_PAR
 
+%left  INSERE       /* a << b (issue 9): abaixo de + e -, acima dos relacionais
+                       (as linhas da issue 6 entram ANTES desta) */
 %left  MAIS MENOS
 %left  VEZES DIVIDIDO RESTO
 %precedence UMENOS  /* só para %prec do menos unário (não vem do léxico):
@@ -752,6 +850,8 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> atribuicao alvo
 %type <str> chamada_encadeada parametros lista_parametros parametro
 %type <str> classe corpo_classe membro_classe metodo_classe lista_simbolos
+%type <str> vetor hash pares par args_chamada argumentos_chamada
+%type <str> bloco bloco_opcional parametros_bloco lista_parametros_bloco
 
 
 %%
@@ -847,6 +947,8 @@ expressao : expressao MAIS expressao
               { $$ = gerar_binario("**", $1, $3); free($1); free($3); }
           | MENOS expressao %prec UMENOS
               { $$ = gerar_unario($2); free($2); }
+          | expressao INSERE expressao   /* issue 9 */
+              { $$ = gerar_insercao($1, $3); free($1); free($3); }
           | primario
           ;
 
@@ -867,6 +969,12 @@ primario  : NUMERO_INTEIRO
           | SELF
               { $$ = strdup("this"); }
           | chamada_encadeada
+          | SIMBOLO   /* (adiantado pela issue 9, para h[:a]) */
+              { $$ = gerar_simbolo($1); free($1); }
+          | vetor
+          | hash
+          | primario ABRE_COL expressao FECHA_COL   /* indexação (issue 9) */
+              { $$ = gerar_indexacao($1, $3); free($1); free($3); }
           ;
 
 /* ---- Issue 4: Variáveis e atribuições ----
@@ -879,6 +987,13 @@ atribuicao : alvo IGUAL expressao
                { $$ = gerar_atribuicao_composta($1, "+", $3); free($1); free($3); }
            | alvo MENOS_IGUAL expressao
                { $$ = gerar_atribuicao_composta($1, "-", $3); free($1); free($3); }
+           /* x[i] = v, x[i] += v, x[i] -= v (issue 9) */
+           | primario ABRE_COL expressao FECHA_COL IGUAL expressao
+               { $$ = gerar_atribuicao_indice($1, $3, "=", $6); free($1); free($3); free($6); }
+           | primario ABRE_COL expressao FECHA_COL MAIS_IGUAL expressao
+               { $$ = gerar_atribuicao_indice($1, $3, "+", $6); free($1); free($3); free($6); }
+           | primario ABRE_COL expressao FECHA_COL MENOS_IGUAL expressao
+               { $$ = gerar_atribuicao_indice($1, $3, "-", $6); free($1); free($3); free($6); }
            ;
 
 /* o que pode ficar à esquerda do = (as issues 9 e 13 acrescentam x[i] e @x) */
@@ -899,21 +1014,103 @@ alvo       : IDENTIFICADOR
 /* ---- Issue 8: Repetições ----
  * regras: repeticao, controle, bloco, parametros_bloco */
 
+/* (adiantado pela issue 9, para ["a", "b"].each do |x| ... end)
+ * O escopo do bloco é aberto antes dos parâmetros, para eles serem
+ * declarados nele (a ação no meio vira $2). */
+bloco : DO { abrir_escopo(ESCOPO_BLOCO); } parametros_bloco comandos END
+          { $$ = gerar_bloco($3, $4); fechar_escopo(); free($3); free($4); }
+      | ABRE_CHAVE { abrir_escopo(ESCOPO_BLOCO); } parametros_bloco comandos FECHA_CHAVE
+          { $$ = gerar_bloco($3, $4); fechar_escopo(); free($3); free($4); }
+      ;
+
+parametros_bloco : /* vazio */
+                     { $$ = strdup(""); }
+                 | BARRA BARRA
+                     { $$ = strdup(""); }
+                 | BARRA lista_parametros_bloco BARRA
+                     { $$ = $2; }
+                 ;
+
+lista_parametros_bloco : IDENTIFICADOR
+                           { declarar_variavel($1); $$ = nome_js($1); free($1); }
+                       | lista_parametros_bloco VIRGULA IDENTIFICADOR
+                           { declarar_variavel($3); char *n = nome_js($3);
+                             $$ = formatar("%s, %s", $1, n); free(n); free($1); free($3); }
+                       ;
+
 /* ---- Issue 9: Arrays e hashes ----
- * regras: vetor, hash, pares, par, indexacao, chamada */
+ * regras: vetor, hash, pares, par, indexacao, chamada
+ * A indexação x[i] fica em primario e x[i] = v em atribuicao. A vírgula
+ * depois do último item é aceita: [1, 2,] e {a: 1,} */
+
+vetor : ABRE_COL FECHA_COL
+          { $$ = gerar_vetor(NULL); }
+      | ABRE_COL argumentos FECHA_COL
+          { $$ = gerar_vetor($2); free($2); }
+      | ABRE_COL argumentos VIRGULA FECHA_COL
+          { $$ = gerar_vetor($2); free($2); }
+      | LISTA_PALAVRAS
+          { $$ = gerar_vetor_palavras($1); free($1); }
+      ;
+
+hash : ABRE_CHAVE FECHA_CHAVE
+         { $$ = gerar_hash(NULL); }
+     | ABRE_CHAVE pares FECHA_CHAVE
+         { $$ = gerar_hash($2); free($2); }
+     | ABRE_CHAVE pares VIRGULA FECHA_CHAVE
+         { $$ = gerar_hash($2); free($2); }
+     ;
+
+pares : par
+      | pares VIRGULA par
+          { $$ = formatar("%s, %s", $1, $3); free($1); free($3); }
+      ;
+
+/* a: 1 (chave símbolo), "a" => 1 (qualquer chave) e produto: (sem valor:
+ * usa a variável ou método produto, como no Ruby 3.1) */
+par : ROTULO expressao
+        { char *k = gerar_simbolo($1); $$ = gerar_par(k, $2); free(k); free($1); free($2); }
+    | ROTULO
+        { char *k = gerar_simbolo($1), *v = gerar_variavel($1);
+          $$ = gerar_par(k, v); free(k); free(v); free($1); }
+    | expressao SETA_HASH expressao
+        { $$ = gerar_par($1, $3); free($1); free($3); }
+    ;
 
 /* ---- Issue 10: Ranges e iteração ----
  * regras: intervalo, chamada_encadeada */
 
-/* (adiantado pela issue 13) obj.metodo, obj.metodo(), obj.metodo(a, b).
- * Com ou sem parênteses o JS é o mesmo (veja gerar_chamada_metodo). */
-chamada_encadeada : primario PONTO IDENTIFICADOR
-                      { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }
-                  | primario PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR
-                      { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }
-                  | primario PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR
-                      { $$ = gerar_chamada_metodo($1, $3, $5); free($1); free($3); free($5); }
+/* (adiantado pela issue 13) obj.metodo, obj.metodo(), obj.metodo(a, b),
+ * com bloco opcional no fim (issue 9). Com ou sem parênteses o JS é o
+ * mesmo (veja gerar_chamada_metodo). */
+chamada_encadeada : primario PONTO IDENTIFICADOR args_chamada bloco_opcional
+                      { $$ = gerar_chamada_metodo($1, $3, $4, $5);
+                        free($1); free($3); free($4); free($5); }
                   ;
+
+/* NULL = sem parênteses */
+args_chamada : /* vazio */
+                 { $$ = NULL; }
+             | ABRE_PAR FECHA_PAR
+                 { $$ = NULL; }
+             | ABRE_PAR argumentos_chamada FECHA_PAR
+                 { $$ = $2; }
+             ;
+
+/* argumentos nomeados (a: 1, produto:) vão no fim, juntos num hash,
+ * como o Ruby faz com um método que recebe um hash */
+argumentos_chamada : argumentos
+                   | pares
+                       { $$ = gerar_hash($1); free($1); }
+                   | argumentos VIRGULA pares
+                       { char *h = gerar_hash($3);
+                         $$ = formatar("%s, %s", $1, h); free(h); free($1); free($3); }
+                   ;
+
+bloco_opcional : /* vazio */
+                   { $$ = NULL; }
+               | bloco
+               ;
 
 /* ---- Issue 11: Métodos e parâmetros ----
  * regras: definicao_metodo, parametros, parametro, retorno,
