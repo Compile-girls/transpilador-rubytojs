@@ -79,6 +79,30 @@ static int continua_linha(int t) {
             return 0;
     }
 }
+
+/* ---- chaves { } (issue 9) ----
+ * O mesmo { abre um hash ou um bloco; o token é ABRE_CHAVE nos dois casos
+ * (a gramática sabe pela posição). O léxico só precisa saber qual é para
+ * tratar a quebra de linha:
+ *   hash  { a: 1,\n b: 2 }   a quebra é ignorada (como dentro de ( e [ )
+ *   bloco { |x| puts x }     a quebra separa comandos, e antes do } sai um
+ *                            FIMDELINHA para fechar o último comando
+ * É hash quando vem depois de = , ( [ << => rótulo | ou no começo do comando;
+ * depois de chamada ou ) é bloco. Uma pilha guarda o tipo de cada { aberto. */
+#define MAX_CHAVES 256
+static char tipos_chave[MAX_CHAVES];   /* 'h' = hash, 'b' = bloco */
+static int n_chaves = 0;
+
+static int chave_abre_hash(int t) {
+    switch (t) {
+        case 0: case FIMDELINHA: case IGUAL: case MAIS_IGUAL: case MENOS_IGUAL:
+        case VIRGULA: case ABRE_PAR: case ABRE_COL: case ABRE_CHAVE: case INSERE:
+        case SETA_HASH: case ROTULO: case BARRA:
+            return 1;
+        default:
+            return 0;
+    }
+}
 %}
 
 %option noyywrap nounput noinput noyy_top_state yylineno stack
@@ -257,9 +281,63 @@ ESPACO      [ \t]
   /* ---- Issue 8: Repetições ----
    * tokens: WHILE, UNTIL, FOR, IN, DO, BREAK, NEXT, REDO, BARRA */
 
+  /* (adiantado pela issue 9, para ["a", "b"].each do |x| ... end) */
+<INITIAL>"do"  { DEVOLVE(DO); }
+<INITIAL>"|"   { DEVOLVE(BARRA); }
+
   /* ---- Issue 9: Arrays e hashes ----
    * tokens: ABRE_COL, FECHA_COL, ABRE_CHAVE, FECHA_CHAVE, ROTULO, INSERE,
-   *   LISTA_PALAVRAS */
+   *   LISTA_PALAVRAS
+   * Dentro de [ ] e de um hash a quebra de linha é ignorada (aninhamento). */
+
+<INITIAL,INTERP>"["  { aninhamento++; DEVOLVE(ABRE_COL); }
+<INITIAL,INTERP>"]"  { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_COL); }
+
+  /* { e }: hash ou bloco (veja chave_abre_hash lá em cima). Só fora de #{ }:
+   * dentro da interpolação o } fecha a interpolação (issue 2). */
+<INITIAL>"{"   {
+                 if (n_chaves >= MAX_CHAVES) {
+                     fprintf(stderr, "erro léxico na linha %d: chaves aninhadas demais\n", yylineno);
+                     exit(1);
+                 }
+                 char tipo = chave_abre_hash(ultimo) ? 'h' : 'b';
+                 tipos_chave[n_chaves++] = tipo;
+                 if (tipo == 'h') aninhamento++;
+                 DEVOLVE(ABRE_CHAVE);
+               }
+<INITIAL>"}"   {
+                 char tipo = n_chaves > 0 ? tipos_chave[--n_chaves] : 'h';
+                 if (tipo == 'b') {
+                     /* fecha o último comando do bloco: { |x| puts x } */
+                     if (ultimo != FIMDELINHA && ultimo != ABRE_CHAVE && ultimo != BARRA) {
+                         n_chaves++;        /* o } volta a ser lido depois */
+                         yyless(0);
+                         DEVOLVE(FIMDELINHA);
+                     }
+                 } else if (aninhamento > 0) {
+                     aninhamento--;
+                 }
+                 DEVOLVE(FECHA_CHAVE);
+               }
+
+  /* << (o Flex prefere o casamento mais longo: << vence <) */
+<INITIAL,INTERP>"<<" { DEVOLVE(INSERE); }
+
+  /* rótulo de hash ou de argumento nomeado: nome: -> ROTULO "nome".
+   * O : não pode ser seguido de outro : (A::B é da issue 19).
+   * Sem valor (produto:,) a gramática usa a variável de mesmo nome. */
+<INITIAL>[A-Za-z_]{IDENT_CHAR}*[?!]?":"/[^:] {
+                 yylval.str = strndup(yytext, (size_t)yyleng - 1);
+                 DEVOLVE(ROTULO);
+               }
+
+  /* %w[a b c] ou %w(a b c): o texto entre os delimitadores vai inteiro e a
+   * gramática separa as palavras */
+<INITIAL>"%w["[^\]]*"]" |
+<INITIAL>"%w("[^)]*")"  {
+                 yylval.str = strndup(yytext + 3, (size_t)yyleng - 4);
+                 DEVOLVE(LISTA_PALAVRAS);
+               }
 
   /* ---- Issue 10: Ranges e iteração ----
    * tokens: PONTO_PONTO, TRES_PONTOS */
@@ -290,6 +368,9 @@ ESPACO      [ \t]
   /* ---- Issue 15: Tratamento de exceções ----
    * tokens: BEGIN_BLOCO, RESCUE, ENSURE, RAISE, SETA_HASH */
 
+  /* (adiantado pela issue 9, para { "chave" => valor }) */
+<INITIAL,INTERP>"=>" { DEVOLVE(SETA_HASH); }
+
   /* ---- Issue 16: Exceções personalizadas ----
    * tokens: SUPER */
 
@@ -309,8 +390,11 @@ ESPACO      [ \t]
    * IDENTIFICADOR: começa com minúscula ou _ (nomes de variáveis e métodos).
    * CONSTANTE:     começa com maiúscula (PI, Pessoa, StandardError).
    * empty? e block_given? são IDENTIFICADOR: o ? faz parte do nome. São regras
-   * próprias (e não um ? genérico) para não atrapalhar o ternário da issue 7. */
+   * próprias (e não um ? genérico) para não atrapalhar o ternário da issue 7.
+   * Depois de um ponto (estado METODO) não há ternário possível, então ali
+   * qualquer nome pode terminar em ? ou ! (lista.include?(x), lista.sort!). */
 
+<METODO>{MINUSCULA}{IDENT_CHAR}*[?!] { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
 <INITIAL,INTERP,METODO>"empty?"        { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
 <INITIAL,INTERP,METODO>"block_given?"  { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
 
