@@ -277,9 +277,16 @@ static char *nome_js(const char *nome) {
     return strdup(nome);
 }
 
-/* uso de uma variável dentro de uma expressão */
+/* definidas na seção da issue 13 (classes) */
+char *resolver_nome_em_classe(const char *nome);
+char *gerar_var_instancia(const char *nome);
+
+/* uso de uma variável dentro de uma expressão. Dentro de classe (issue 13),
+ * constante da classe vira Classe.NOME e nome sem variável local vira
+ * chamada de método em self: saldo -> rbChamar(this, 'saldo') */
 char *gerar_variavel(const char *nome) {
-    return nome_js(nome);
+    char *r = resolver_nome_em_classe(nome);
+    return r ? r : nome_js(nome);
 }
 
 /* nome = expr
@@ -288,6 +295,12 @@ char *gerar_variavel(const char *nome) {
  *   1ª vez dentro de if/while/begin: sai só "nome = expr" e o nome vai para a
  *   lista de pendentes; o "let nome;" é posto antes do bloco por fechar_bloco_js() */
 char *gerar_atribuicao(const char *nome, const char *expr) {
+    if (nome[0] == '@') {   /* @x = expr (issue 13): sem let */
+        char *v = gerar_var_instancia(nome);
+        char *r = formatar("%s = %s", v, expr);
+        free(v);
+        return r;
+    }
     char *js = nome_js(nome);
     char *r;
     if (variavel_declarada(nome)) {
@@ -314,9 +327,9 @@ char *gerar_atribuicao(const char *nome, const char *expr) {
  * sai "let nome = rbSomarOp(null, expr)" e o runtime lança o erro. */
 char *gerar_atribuicao_composta(const char *nome, const char *op, const char *expr) {
     const char *funcao = strcmp(op, "+") == 0 ? "rbSomarOp" : "rbSubtrairOp";
-    char *js = nome_js(nome);
+    char *js = nome[0] == '@' ? gerar_var_instancia(nome) : nome_js(nome);
     char *r;
-    if (variavel_declarada(nome)) {
+    if (nome[0] == '@' || variavel_declarada(nome)) {
         r = formatar("%s = %s(%s, %s)", js, funcao, js, expr);
     } else {
         char *valor = formatar("%s(null, %s)", funcao, expr);
@@ -363,14 +376,70 @@ char *gerar_insercao(void) { return NULL; }
 
 /* Issue 10 */
 char *gerar_intervalo(void) { return NULL; }
-char *gerar_chamada_metodo(void) { return NULL; }
+
+char *gerar_new(const char *classe, const char *args);   /* issue 13 */
+
+/* (adiantado pela issue 13) alvo.nome(args)
+ * Convenção usada em TODA a gramática: chamada em objeto é sempre chamada de
+ * MÉTODO, com ou sem parênteses (obj.nome e obj.nome() geram o mesmo JS).
+ * Por isso attr_reader gera métodos, não getters.
+ *   Classe.new(a)  ->  new Classe(a)
+ *   obj.nome       ->  rbChamar(obj, 'nome')   (o runtime escolhe entre o
+ *                      método do objeto e a tabela rbMetodos)
+ *   self.nome      ->  rbChamar(this, 'nome')  (também via rbChamar: self.class
+ *                      e self.to_s vêm de rbMetodos, não existem em this)
+ * args NULL = sem argumentos. */
+char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args) {
+    if (!args) args = "";
+    if (strcmp(nome, "new") == 0) return gerar_new(alvo, args);
+    if (*args) return formatar("rbChamar(%s, '%s', %s)", alvo, nome, args);
+    return formatar("rbChamar(%s, '%s')", alvo, nome);
+}
 
 /* Issue 11 */
 char *gerar_metodo(void) { return NULL; }
-char *gerar_parametro(void) { return NULL; }
 char *gerar_chamada(void) { return NULL; }
 char *gerar_retorno(void) { return NULL; }
-char *aplicar_retorno_implicito(void) { return NULL; }
+
+/* (adiantado pela issue 13) parâmetro de def: declara o nome no escopo do
+ * método (chame depois de abrir_escopo). padrao NULL = sem valor padrão.
+ *   saldo = 0  ->  saldo = 0   (default do JS) */
+char *gerar_parametro(const char *nome, const char *padrao) {
+    declarar_variavel(nome);
+    char *js = nome_js(nome);
+    if (!padrao) return js;
+    char *r = formatar("%s = %s", js, padrao);
+    free(js);
+    return r;
+}
+
+/* (adiantado pela issue 13) retorno implícito: o método Ruby devolve o valor
+ * do último comando. Cada regra de comando chama anotar_comando(texto, ok)
+ * com ok = 1 se dá para pôr "return " na frente. O último comando do corpo é
+ * o último anotado antes do END (comandos internos de if/while são anotados
+ * antes do comando de fora), e o texto dele é o final do corpo.
+ * comandos vazio zera a anotação (corpo vazio não tem retorno). */
+static size_t ultimo_cmd_tam = 0;
+static int ultimo_cmd_retornavel = 0;
+
+void anotar_comando(const char *texto, int retornavel) {
+    ultimo_cmd_tam = strlen(texto);
+    ultimo_cmd_retornavel = retornavel;
+}
+
+void zerar_ultimo_comando(void) {
+    ultimo_cmd_tam = 0;
+    ultimo_cmd_retornavel = 0;
+}
+
+/* "a;\nb;\n" -> "a;\nreturn b;\n" (devolve texto novo) */
+char *aplicar_retorno_implicito(const char *corpo) {
+    size_t n = strlen(corpo);
+    if (!ultimo_cmd_retornavel || ultimo_cmd_tam == 0 || ultimo_cmd_tam > n)
+        return strdup(corpo);
+    size_t inicio = n - ultimo_cmd_tam;
+    return formatar("%.*sreturn %s", (int)inicio, corpo, corpo + inicio);
+}
 
 /* Issue 12 */
 char *gerar_lambda(void) { return NULL; }
@@ -380,14 +449,166 @@ char *gerar_passagem_bloco(void) { return NULL; }
 char *gerar_require(void) { return NULL; }
 char *gerar_delegacao(void) { return NULL; }
 
-/* Issue 13 */
-char *gerar_classe(void) { return NULL; }
-char *gerar_construtor(void) { return NULL; }
-char *gerar_metodo_instancia(void) { return NULL; }
-char *gerar_metodo_classe(void) { return NULL; }
-char *gerar_new(void) { return NULL; }
-char *gerar_attr_reader(void) { return NULL; }
-char *gerar_var_instancia(void) { return NULL; }
+/* ---- Issue 13: classes e objetos ----
+ *
+ * class Conta < Base            class Conta extends Base {
+ *   LIMITE = 3                    static LIMITE = 3;
+ *   attr_reader :saldo            saldo() { return this._saldo; }
+ *   def initialize(s)             constructor(s) { super(); this._saldo = s; }
+ *     @saldo = s
+ *   end
+ *   def dobro                     dobro() { return rbMultiplicar(rbChamar(this, 'saldo'), 2); }
+ *     saldo * 2
+ *   end
+ *   def self.criar                static criar() { return new Conta(Conta.LIMITE); }
+ *     Conta.new(LIMITE)
+ *   end
+ * end                           }
+ *
+ * Convenções:
+ *   - @x vira this._x. O _ é obrigatório: attr_reader gera o MÉTODO x() no
+ *     protótipo, e uma propriedade this.x no objeto esconderia esse método.
+ *   - obj.x é sempre chamada de método (veja gerar_chamada_metodo).
+ *   - Constante da classe vira static e, dentro da classe, Classe.NOME.
+ *   - Dentro de método, nome sem variável local é método de self: rbChamar(this, 'x').
+ *   - Classes não se aninham (class dentro de class não é aceito). */
+
+static char  *classe_atual = NULL;       /* NULL fora de class ... end */
+static char  *superclasse_atual = NULL;  /* NULL se não tem < Base */
+static char **constantes_classe = NULL;  /* constantes declaradas na classe */
+static int    n_constantes_classe = 0;
+static int    dentro_metodo = 0;         /* > 0 dentro de def (de classe) */
+
+/* chamada pelo cabeçalho "class Nome [< Base]", antes do corpo */
+void iniciar_classe(const char *nome, const char *base) {
+    classe_atual = strdup(nome);
+    superclasse_atual = base ? strdup(base) : NULL;
+}
+
+/* chamadas no começo (depois do nome) e no fim de cada def da classe */
+void abrir_metodo(void) {
+    abrir_escopo(ESCOPO_METODO);
+    dentro_metodo++;
+}
+
+void fechar_metodo(void) {
+    fechar_escopo();
+    dentro_metodo--;
+}
+
+/* usada por gerar_variavel: devolve NULL se o nome não muda por estar na classe */
+char *resolver_nome_em_classe(const char *nome) {
+    if (!classe_atual) return NULL;
+    if (isupper((unsigned char)nome[0])) {
+        if (lista_tem(constantes_classe, n_constantes_classe, nome))
+            return formatar("%s.%s", classe_atual, nome);
+        return NULL;
+    }
+    if (dentro_metodo && !variavel_declarada(nome))
+        return formatar("rbChamar(this, '%s')", nome);
+    return NULL;
+}
+
+/* @saldo -> this._saldo   (o texto vem do léxico com o @) */
+char *gerar_var_instancia(const char *nome) {
+    return formatar("this._%s", nome[0] == '@' ? nome + 1 : nome);
+}
+
+/* Classe.new(args) -> new Classe(args). Alvo que não é um nome simples
+ * (ex.: rbChamar(...)) vai entre parênteses: new (alvo)(args) */
+char *gerar_new(const char *classe, const char *args) {
+    if (!args) args = "";
+    if (strpbrk(classe, "( `"))
+        return formatar("new (%s)(%s)", classe, args);
+    return formatar("new %s(%s)", classe, args);
+}
+
+/* monta "cabecalho {\n corpo }\n" com o corpo indentado ("{}" se vazio) */
+static char *bloco_metodo(const char *cabecalho, const char *corpo) {
+    if (!*corpo) return formatar("%s {}\n", cabecalho);
+    char *ind = indentar(corpo);
+    char *r = formatar("%s {\n%s}\n", cabecalho, ind);
+    free(ind);
+    return r;
+}
+
+/* def initialize(params) -> constructor(params). Numa subclasse o JS exige
+ * super() antes de usar this; se o corpo não chama super, ele é posto no
+ * começo (a issue 16 trata o super com argumentos). */
+char *gerar_construtor(const char *params, const char *corpo) {
+    char *c = (superclasse_atual && !strstr(corpo, "super("))
+                  ? juntar("super();\n", corpo) : strdup(corpo);
+    char *cab = formatar("constructor(%s)", params);
+    char *r = bloco_metodo(cab, c);
+    free(c); free(cab);
+    return r;
+}
+
+/* def nome(params) ... end -> nome(params) { ... } com retorno implícito.
+ * Chame logo depois de reduzir o corpo (usa a anotação do último comando). */
+char *gerar_metodo_instancia(const char *nome, const char *params, const char *corpo) {
+    if (strcmp(nome, "initialize") == 0) return gerar_construtor(params, corpo);
+    char *c = aplicar_retorno_implicito(corpo);
+    char *cab = formatar("%s(%s)", nome, params);
+    char *r = bloco_metodo(cab, c);
+    free(c); free(cab);
+    return r;
+}
+
+/* def self.nome(params) ... end -> static nome(params) { ... } */
+char *gerar_metodo_classe(const char *nome, const char *params, const char *corpo) {
+    char *c = aplicar_retorno_implicito(corpo);
+    char *cab = formatar("static %s(%s)", nome, params);
+    char *r = bloco_metodo(cab, c);
+    free(c); free(cab);
+    return r;
+}
+
+/* attr_reader :a, :b -> um método por nome: a() { return this._a; }
+ * nomes vem separado por vírgula ("a,b"). Devolve NULL se a macro não é
+ * attr_reader (attr_writer/attr_accessor não são suportados ainda). */
+char *gerar_attr_reader(const char *macro, const char *nomes) {
+    if (strcmp(macro, "attr_reader") != 0) {
+        fprintf(stderr, "erro na linha %d: '%s' não é suportado no corpo da classe\n",
+                yylineno, macro);
+        return NULL;
+    }
+    char *copia = strdup(nomes), *r = strdup("");
+    for (char *n = strtok(copia, ","); n; n = strtok(NULL, ",")) {
+        char *m = formatar("%s%s() {\n  return this._%s;\n}\n", *r ? "\n" : "", n, n);
+        char *t = juntar(r, m);
+        free(r); free(m);
+        r = t;
+    }
+    free(copia);
+    return r;
+}
+
+/* LIMITE = 3 no corpo da classe -> static LIMITE = 3; */
+char *gerar_constante_classe(const char *nome, const char *expr) {
+    if (!lista_tem(constantes_classe, n_constantes_classe, nome))
+        lista_add(&constantes_classe, &n_constantes_classe, nome);
+    return formatar("static %s = %s;\n", nome, expr);
+}
+
+/* junta os membros do corpo com uma linha em branco entre eles */
+char *juntar_membro(const char *corpo, const char *membro) {
+    if (!*corpo) return strdup(membro);
+    return formatar("%s\n%s", corpo, membro);
+}
+
+/* fecha a classe: monta o texto e limpa o estado da classe atual */
+char *gerar_classe(const char *corpo) {
+    char *cab = superclasse_atual
+                    ? formatar("class %s extends %s", classe_atual, superclasse_atual)
+                    : formatar("class %s", classe_atual);
+    char *r = bloco_metodo(cab, corpo);
+    free(cab);
+    free(classe_atual); classe_atual = NULL;
+    free(superclasse_atual); superclasse_atual = NULL;
+    lista_limpar(&constantes_classe, &n_constantes_classe);
+    return r;
+}
 
 /* Issue 14 */
 char *gerar_heranca(void) { return NULL; }
@@ -529,6 +750,8 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> saida nome_saida argumentos string partes_string
 %type <str> expressao primario
 %type <str> atribuicao alvo
+%type <str> chamada_encadeada parametros lista_parametros parametro
+%type <str> classe corpo_classe membro_classe metodo_classe lista_simbolos
 
 
 %%
@@ -542,7 +765,7 @@ programa : comandos FIMARQUIVO
          ;
 
 comandos : /* vazio */
-             { $$ = strdup(""); }
+             { $$ = strdup(""); zerar_ultimo_comando(); }
          | comandos comando
              { $$ = juntar($1, $2); free($1); free($2); }
          ;
@@ -552,11 +775,16 @@ comandos : /* vazio */
 comando  : FIMDELINHA
              { $$ = strdup(""); }
          | saida FIMDELINHA
-             { $$ = formatar("%s;\n", $1); free($1); }
-        | atribuicao FIMDELINHA
-             { $$ = formatar("%s;\n", $1); free($1); }
+             { $$ = formatar("%s;\n", $1); anotar_comando($$, 1); free($1); }
+         | atribuicao FIMDELINHA
+             { $$ = formatar("%s;\n", $1);
+               /* "return let x = 1" não é JS válido */
+               anotar_comando($$, strncmp($1, "let ", 4) != 0 && strncmp($1, "const ", 6) != 0);
+               free($1); }
          | expressao FIMDELINHA
-             { $$ = formatar("%s;\n", $1); free($1); }
+             { $$ = formatar("%s;\n", $1); anotar_comando($$, 1); free($1); }
+         | classe FIMDELINHA
+             { $$ = $1; anotar_comando($$, 0); }
          ;
 
 /* ---- Issue 2: Strings e saída ----
@@ -634,6 +862,11 @@ primario  : NUMERO_INTEIRO
               { $$ = gerar_variavel($1); free($1); }
           | CONSTANTE
               { $$ = gerar_variavel($1); free($1); }
+          | VAR_INSTANCIA
+              { $$ = gerar_var_instancia($1); free($1); }
+          | SELF
+              { $$ = strdup("this"); }
+          | chamada_encadeada
           ;
 
 /* ---- Issue 4: Variáveis e atribuições ----
@@ -651,6 +884,7 @@ atribuicao : alvo IGUAL expressao
 /* o que pode ficar à esquerda do = (as issues 9 e 13 acrescentam x[i] e @x) */
 alvo       : IDENTIFICADOR
            | CONSTANTE
+           | VAR_INSTANCIA   /* issue 13: @x = ... (gerar_atribuicao vê o @) */
            ;
 
 /* ---- Issue 5: Tipos e valores ----
@@ -671,15 +905,93 @@ alvo       : IDENTIFICADOR
 /* ---- Issue 10: Ranges e iteração ----
  * regras: intervalo, chamada_encadeada */
 
+/* (adiantado pela issue 13) obj.metodo, obj.metodo(), obj.metodo(a, b).
+ * Com ou sem parênteses o JS é o mesmo (veja gerar_chamada_metodo). */
+chamada_encadeada : primario PONTO IDENTIFICADOR
+                      { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }
+                  | primario PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR
+                      { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }
+                  | primario PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR
+                      { $$ = gerar_chamada_metodo($1, $3, $5); free($1); free($3); free($5); }
+                  ;
+
 /* ---- Issue 11: Métodos e parâmetros ----
  * regras: definicao_metodo, parametros, parametro, retorno,
  *   chamada_sem_parenteses */
+
+/* (adiantado pela issue 13) parâmetros de def; cada um é declarado no escopo
+ * do método, que precisa estar aberto antes (abrir_metodo) */
+parametros : /* vazio */
+               { $$ = strdup(""); }
+           | ABRE_PAR FECHA_PAR
+               { $$ = strdup(""); }
+           | ABRE_PAR lista_parametros FECHA_PAR
+               { $$ = $2; }
+           ;
+
+lista_parametros : parametro
+                 | lista_parametros VIRGULA parametro
+                     { $$ = formatar("%s, %s", $1, $3); free($1); free($3); }
+                 ;
+
+parametro : IDENTIFICADOR
+              { $$ = gerar_parametro($1, NULL); free($1); }
+          | IDENTIFICADOR IGUAL expressao
+              { $$ = gerar_parametro($1, $3); free($1); free($3); }
+          ;
 
 /* ---- Issue 12: Blocos, lambdas e procs ----
  * regras: lambda, argumento_bloco */
 
 /* ---- Issue 13: Classes e objetos ----
- * regras: classe, corpo_classe, metodo_classe */
+ * regras: classe, cabecalho_classe, corpo_classe, membro_classe,
+ *   metodo_classe, lista_simbolos
+ * O cabeçalho é reduzido antes do corpo: assim o nome da classe e as
+ * constantes já são conhecidos quando os métodos são lidos. */
+
+classe : cabecalho_classe corpo_classe END
+           { $$ = gerar_classe($2); free($2); }
+       ;
+
+cabecalho_classe : CLASS CONSTANTE FIMDELINHA
+                     { iniciar_classe($2, NULL); free($2); }
+                 | CLASS CONSTANTE MENOR CONSTANTE FIMDELINHA
+                     { iniciar_classe($2, $4); free($2); free($4); }
+                 ;
+
+corpo_classe : /* vazio */
+                 { $$ = strdup(""); }
+             | corpo_classe FIMDELINHA
+             | corpo_classe membro_classe FIMDELINHA
+                 { $$ = juntar_membro($1, $2); free($1); free($2); }
+             ;
+
+membro_classe : metodo_classe
+              | CONSTANTE IGUAL expressao
+                  { $$ = gerar_constante_classe($1, $3); free($1); free($3); }
+              | IDENTIFICADOR lista_simbolos
+                  { $$ = gerar_attr_reader($1, $2); free($1); free($2);
+                    if (!$$) YYABORT; }
+              | IDENTIFICADOR ABRE_PAR lista_simbolos FECHA_PAR
+                  { $$ = gerar_attr_reader($1, $3); free($1); free($3);
+                    if (!$$) YYABORT; }
+              ;
+
+/* nomes dos símbolos separados por vírgula: :a, :b -> "a,b" */
+lista_simbolos : SIMBOLO
+               | lista_simbolos VIRGULA SIMBOLO
+                   { $$ = formatar("%s,%s", $1, $3); free($1); free($3); }
+               ;
+
+/* def nome(...) e def self.nome(...). A ação no meio abre o escopo do método
+ * antes dos parâmetros, para eles serem declarados nele. */
+metodo_classe : DEF IDENTIFICADOR { abrir_metodo(); } parametros FIMDELINHA comandos END
+                  { $$ = gerar_metodo_instancia($2, $4, $6);
+                    fechar_metodo(); free($2); free($4); free($6); }
+              | DEF SELF PONTO IDENTIFICADOR { abrir_metodo(); } parametros FIMDELINHA comandos END
+                  { $$ = gerar_metodo_classe($4, $6, $8);
+                    fechar_metodo(); free($4); free($6); free($8); }
+              ;
 
 /* ---- Issue 14: Herança e sobrecarga ----
  * regras: heranca, nome_metodo */
