@@ -24,6 +24,9 @@ int aninhamento = 0;          /* profundidade de ( [ { abertos */
 
 #define DEVOLVE(t) do { ultimo = (t); return (t); } while (0)
 
+/* depois do nome que vem após um ponto, volta ao estado anterior (issue 13) */
+#define SAI_METODO() do { if (YY_START == METODO) yy_pop_state(); } while (0)
+
 /* ---- strings (issue 2) ---- */
 
 /* pedaço de texto dentro de "..." (escapes já resolvidos) */
@@ -122,6 +125,9 @@ ESPACO      [ \t]
 "("            { aninhamento++; DEVOLVE(ABRE_PAR); }
 ")"            { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_PAR); }
 ","            { DEVOLVE(VIRGULA); }
+
+  /* ; separa comandos na mesma linha: class Erro < StandardError; end */
+";"            { if (ultimo != 0 && ultimo != FIMDELINHA) DEVOLVE(FIMDELINHA); }
 
 <INITIAL,METODO><<EOF>> {
                  /* fecha o último comando (se faltou \n) e devolve
@@ -223,13 +229,30 @@ ESPACO      [ \t]
   /* ---- Issue 5: Tipos e valores ----
    * tokens: VERDADEIRO, FALSO, NIL, SIMBOLO, PONTO */
 
+  /* (adiantado pela issue 13) o PONTO entra no estado METODO: o nome depois
+   * do ponto é sempre IDENTIFICADOR, mesmo se for palavra reservada
+   * (obj.class). As regras de IDENTIFICADOR e CONSTANTE saem do estado. */
+<INITIAL,INTERP>"."   { yy_push_state(METODO); DEVOLVE(PONTO); }
+
+  /* (adiantado pela issue 13, para attr_reader :a, :b) :nome -> SIMBOLO "nome" */
+<INITIAL,INTERP>":"[A-Za-z_]{IDENT_CHAR}*[?!]? {
+                 yylval.str = strdup(yytext + 1);
+                 DEVOLVE(SIMBOLO);
+               }
+
   /* ---- Issue 6: Operadores relacionais e lógicos ----
    * tokens: IGUAL_IGUAL, DIFERENTE, MAIOR, MENOR, MAIOR_IGUAL,
    *   MENOR_IGUAL, E_LOGICO, OU_LOGICO, NAO_LOGICO */
 
+  /* (adiantado pela issue 13, para class X < Y) */
+<INITIAL,INTERP>"<"   { DEVOLVE(MENOR); }
+
   /* ---- Issue 7: Condicionais ----
    * tokens: IF, ELSIF, ELSE, UNLESS, CASE, WHEN, THEN, END, INTERROGACAO,
    *   DOIS_PONTOS */
+
+  /* (adiantado pela issue 13, para fechar class e def) */
+<INITIAL,INTERP>"end" { DEVOLVE(END); }
 
   /* ---- Issue 8: Repetições ----
    * tokens: WHILE, UNTIL, FOR, IN, DO, BREAK, NEXT, REDO, BARRA */
@@ -244,11 +267,25 @@ ESPACO      [ \t]
   /* ---- Issue 11: Métodos e parâmetros ----
    * tokens: DEF, RETURN */
 
+  /* (adiantado pela issue 13, para os métodos das classes) */
+<INITIAL,INTERP>"def" { DEVOLVE(DEF); }
+
   /* ---- Issue 12: Blocos, lambdas e procs ----
    * tokens: SETA, E_COMERCIAL, YIELD, REQUIRE */
 
   /* ---- Issue 13: Classes e objetos ----
-   * tokens: CLASS, SELF, VAR_INSTANCIA */
+   * tokens: CLASS, SELF, VAR_INSTANCIA
+   * As palavras reservadas não valem no estado METODO: obj.class é IDENTIFICADOR. */
+
+<INITIAL,INTERP>"class" { DEVOLVE(CLASS); }
+<INITIAL,INTERP>"self"  { DEVOLVE(SELF); }
+
+  /* @nome: o texto vai com o @ (gerar_atribuicao usa o @ para saber que é
+   * variável de instância) */
+<INITIAL,INTERP>"@"[A-Za-z_]{IDENT_CHAR}* {
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(VAR_INSTANCIA);
+               }
 
   /* ---- Issue 15: Tratamento de exceções ----
    * tokens: BEGIN_BLOCO, RESCUE, ENSURE, RAISE, SETA_HASH */
@@ -274,15 +311,17 @@ ESPACO      [ \t]
    * empty? e block_given? são IDENTIFICADOR: o ? faz parte do nome. São regras
    * próprias (e não um ? genérico) para não atrapalhar o ternário da issue 7. */
 
-<INITIAL,INTERP,METODO>"empty?"        { yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
-<INITIAL,INTERP,METODO>"block_given?"  { yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+<INITIAL,INTERP,METODO>"empty?"        { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+<INITIAL,INTERP,METODO>"block_given?"  { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
 
 <INITIAL,INTERP,METODO>{MINUSCULA}{IDENT_CHAR}* {
+                 SAI_METODO();
                  yylval.str = strdup(yytext);
                  DEVOLVE(IDENTIFICADOR);
                }
 
 <INITIAL,INTERP,METODO>{MAIUSCULA}{IDENT_CHAR}* {
+                 SAI_METODO();
                  yylval.str = strdup(yytext);
                  DEVOLVE(CONSTANTE);
                }
