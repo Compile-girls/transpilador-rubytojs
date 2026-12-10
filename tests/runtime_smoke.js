@@ -38,6 +38,7 @@ t('0 e "" são verdadeiros', () => { assert(rbVerdadeiro(0)); assert(rbVerdadeir
 t('igualdade', () => { assert(rbIgual(1, rbFloat(1))); assert(rbIgual([1, 2], [1, 2])); assert(!rbIgual(null, false)); });
 // issue 7
 t('rbCasa', () => { assert(rt.rbCasa(new RbRange(1, 5), 3)); assert(!rt.rbCasa(new RbRange(1, 5), 9)); assert(rt.rbCasa(rbClasse(1), 4)); assert(rt.rbCasa('a', 'a')); assert(!rt.rbCasa(1, 2)); class K {} assert(rt.rbCasa(K, new K())); });
+t('range de números não casa com string', () => assert(!rt.rbCasa(new RbRange(1, 10), '5')));
 // issue 9
 t('hash com padrão e +=', () => { const h = new RbHash(0); rt.rbDefinirIndice(h, 'a', rt.rbIndice(h, 'a') + 1); assert.strictEqual(rt.rbIndice(h, 'a'), 1); });
 t('índice negativo e fora do limite', () => { assert.strictEqual(rt.rbIndice([1, 2, 3], -1), 3); assert.strictEqual(rt.rbIndice([1], 5), null); });

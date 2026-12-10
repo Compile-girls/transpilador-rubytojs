@@ -21,6 +21,7 @@
 static int ultimo = 0;        /* último token devolvido (0 = nenhum ainda) */
 static int fim_enviado = 0;   /* FIMARQUIVO já foi devolvido? */
 int aninhamento = 0;          /* profundidade de ( [ { abertos */
+static int ternarios = 0;     /* "?" ainda sem o ":" (issue 7) */
 
 #define DEVOLVE(t) do { ultimo = (t); return (t); } while (0)
 
@@ -80,6 +81,14 @@ static int termina_valor(int t) {
     }
 }
 
+/* "x ? a :b" é ternário no Ruby, e não o símbolo :b: com um "?" aberto, um ":"
+ * colado depois de um valor fecha o ternário (issue 7) */
+static int dois_pontos_do_ternario(void) {
+    if (ternarios == 0 || !termina_valor(ultimo)) return 0;
+    ternarios--;
+    return 1;
+}
+
 /* Depois destes tokens a quebra de linha NÃO termina o comando */
 static int continua_linha(int t) {
     switch (t) {
@@ -88,6 +97,7 @@ static int continua_linha(int t) {
         case IGUAL_IGUAL: case DIFERENTE: case MAIOR: case MENOR:
         case MAIOR_IGUAL: case MENOR_IGUAL: case E_LOGICO: case OU_LOGICO:
         case NAO_LOGICO: case PONTO: case INSERE: case SETA_HASH:
+        case INTERROGACAO: case DOIS_PONTOS:
             return 1;
         default:
             return 0;
@@ -138,7 +148,7 @@ ESPACO      [ \t]
 
 "("            { aninhamento++; DEVOLVE(ABRE_PAR); }
 ")"            { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_PAR); }
-","            { DEVOLVE(VIRGULA); }
+<INITIAL,INTERP>"," { DEVOLVE(VIRGULA); }
 
 <INITIAL,METODO><<EOF>> {
                  /* fecha o último comando (se faltou \n) e devolve
@@ -246,6 +256,7 @@ ESPACO      [ \t]
 
   /* símbolo: :nome, :@nome, :ligado?, :salvar!  (o texto vai sem o ":") */
 <INITIAL,INTERP>":"@?[A-Za-z_]{IDENT_CHAR}*[?!]? {
+                 if (dois_pontos_do_ternario()) { yyless(1); DEVOLVE(DOIS_PONTOS); }
                  yylval.str = strdup(yytext + 1);
                  DEVOLVE(SIMBOLO);
                }
@@ -303,6 +314,7 @@ ESPACO      [ \t]
                  DEVOLVE(IDENTIFICADOR);
                }
 <INITIAL,INTERP>":"@?[A-Za-z_]{IDENT_CHAR}*/"!=" {
+                 if (dois_pontos_do_ternario()) { yyless(1); DEVOLVE(DOIS_PONTOS); }
                  yylval.str = strdup(yytext + 1);
                  DEVOLVE(SIMBOLO);
                }
@@ -310,6 +322,20 @@ ESPACO      [ \t]
   /* ---- Issue 7: Condicionais ----
    * tokens: IF, ELSIF, ELSE, UNLESS, CASE, WHEN, THEN, END, INTERROGACAO,
    *   DOIS_PONTOS */
+
+<INITIAL,INTERP>"if"     { DEVOLVE(IF); }
+<INITIAL,INTERP>"elsif"  { DEVOLVE(ELSIF); }
+<INITIAL,INTERP>"else"   { DEVOLVE(ELSE); }
+<INITIAL,INTERP>"unless" { DEVOLVE(UNLESS); }
+<INITIAL,INTERP>"case"   { DEVOLVE(CASE); }
+<INITIAL,INTERP>"when"   { DEVOLVE(WHEN); }
+<INITIAL,INTERP>"then"   { DEVOLVE(THEN); }
+<INITIAL,INTERP>"end" { DEVOLVE(END); }
+
+  /* ternário. O ? de um nome (x.empty?) é lido pelas regras de IDENTIFICADOR,
+   * que casam com mais letras, e o : de um símbolo pelas regras de SIMBOLO. */
+<INITIAL,INTERP>"?"      { ternarios++; DEVOLVE(INTERROGACAO); }
+<INITIAL,INTERP>":"      { if (ternarios > 0) ternarios--; DEVOLVE(DOIS_PONTOS); }
 
   /* ---- Issue 8: Repetições ----
    * tokens: WHILE, UNTIL, FOR, IN, DO, BREAK, NEXT, REDO, BARRA */
@@ -320,6 +346,10 @@ ESPACO      [ \t]
 
   /* ---- Issue 10: Ranges e iteração ----
    * tokens: PONTO_PONTO, TRES_PONTOS */
+
+  /* (adiantado pela issue 7, para "when 1..5") */
+<INITIAL,INTERP>".."     { DEVOLVE(PONTO_PONTO); }
+<INITIAL,INTERP>"..."    { DEVOLVE(TRES_PONTOS); }
 
   /* ---- Issue 11: Métodos e parâmetros ----
    * tokens: DEF, RETURN */

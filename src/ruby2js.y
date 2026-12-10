@@ -345,12 +345,27 @@ char *gerar_simbolo(const char *nome) {
     return formatar("rbSimbolo('%s')", nome);
 }
 
+/* Integer, String... num "when" ou num == são as classes do Ruby (no JS esses
+ * nomes são outra coisa ou não existem) */
+static char *classe_embutida(const char *js) {
+    static const char *classes[] = {"Integer", "Float", "String", "Symbol", "Array",
+        "Hash", "Range", "NilClass", "TrueClass", "FalseClass", NULL};
+    for (int i = 0; classes[i]; i++)
+        if (strcmp(js, classes[i]) == 0 && !variavel_declarada(js))
+            return formatar("rbClasseNomeada('%s')", js);
+    return strdup(js);
+}
+
 /* ---- Issue 6: operadores relacionais e lógicos ----
  * == e != usam rbIgual (1 == 1.0 é true; vetores e hashes comparam o conteúdo).
  * <, >, <= e >= são os do JS (o RbFloat entra como número, pelo valueOf). */
 char *gerar_comparacao(const char *op, const char *esq, const char *dir) {
-    if (strcmp(op, "==") == 0) return formatar("rbIgual(%s, %s)", esq, dir);
-    if (strcmp(op, "!=") == 0) return formatar("(!rbIgual(%s, %s))", esq, dir);
+    if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
+        char *a = classe_embutida(esq), *b = classe_embutida(dir);
+        char *r = formatar(op[0] == '=' ? "rbIgual(%s, %s)" : "(!rbIgual(%s, %s))", a, b);
+        free(a); free(b);
+        return r;
+    }
     return formatar("(%s %s %s)", esq, op, dir);
 }
 
@@ -372,12 +387,191 @@ char *gerar_negacao(const char *operando) {
     return formatar("(!rbVerdadeiro(%s))", operando);
 }
 
-/* Issue 7 */
-char *gerar_if(void) { return NULL; }
-char *gerar_unless(void) { return NULL; }
-char *gerar_case(void) { return NULL; }
-char *gerar_ternario(void) { return NULL; }
-char *gerar_modificador(void) { return NULL; }
+/* ---- Issue 7: condicionais ----
+ *
+ * No Ruby if e case têm valor (x = if ... end); no JS são só comandos. Por isso
+ * cada instrução é guardada nas duas formas (Trecho) e a forma certa é escolhida
+ * quando se sabe onde ela aparece. */
+
+typedef struct Trecho {
+    char *antes;     /* num corpo com várias linhas: os comandos antes do último */
+    char *comando;   /* o (último) comando, terminado em ";\n" ou "}\n" */
+    char *valor;     /* o mesmo (último) comando como expressão */
+    int   eh_if;     /* é uma cadeia if/else? então no else sai "else if" */
+} Trecho;
+
+/* "let" de variáveis criadas dentro de if/case: saem antes do comando */
+static char *declaracoes = NULL;
+
+static void guardar_declaracoes(char *texto) {   /* fica dona de texto */
+    char *tudo = juntar(declaracoes, texto);
+    free(declaracoes);
+    free(texto);
+    declaracoes = tudo;
+}
+
+/* todas as funções abaixo ficam donas dos textos e Trechos que recebem */
+static Trecho *novo_trecho(char *comando, char *valor) {
+    Trecho *t = calloc(1, sizeof *t);
+    t->antes = strdup("");
+    t->comando = comando;
+    t->valor = valor;
+    return t;
+}
+
+static void liberar_trecho(Trecho *t) {
+    if (!t) return;
+    free(t->antes); free(t->comando); free(t->valor); free(t);
+}
+
+Trecho *trecho_vazio(void) {
+    return novo_trecho(strdup(""), strdup("null"));
+}
+
+Trecho *trecho_expressao(char *expr) {
+    return novo_trecho(formatar("%s;\n", expr), expr);
+}
+
+/* atribuição: como valor vai entre parênteses */
+Trecho *trecho_atribuicao(char *atribuicao) {
+    Trecho *t = novo_trecho(formatar("%s;\n", atribuicao), formatar("(%s)", atribuicao));
+    free(atribuicao);
+    return t;
+}
+
+/* corpo + mais uma linha */
+Trecho *juntar_trechos(Trecho *corpo, Trecho *linha) {
+    char *antes = juntar(corpo->antes, corpo->comando);
+    char *tudo = juntar(antes, linha->antes);
+    free(antes);
+    free(linha->antes);
+    linha->antes = tudo;
+    if (*tudo) linha->eh_if = 0;
+    liberar_trecho(corpo);
+    return linha;
+}
+
+static char *como_comandos(const Trecho *t) {
+    return juntar(t->antes, t->comando);
+}
+
+/* como expressão; um corpo com várias linhas vira função imediata */
+static char *como_valor(const Trecho *t) {
+    if (!*t->antes) return strdup(t->valor);
+    char *corpo = formatar("%sreturn %s;\n", t->antes, t->valor);
+    char *indentado = indentar(corpo);
+    char *r = formatar("(() => {\n%s})()", indentado);
+    free(corpo); free(indentado);
+    return r;
+}
+
+/* if/case usado dentro de uma expressão */
+char *valor_de(Trecho *t) {
+    char *r = como_valor(t);
+    liberar_trecho(t);
+    return r;
+}
+
+static char *bloco_js(const Trecho *t) {
+    char *texto = como_comandos(t), *indentado = indentar(texto);
+    char *r = formatar("{\n%s}", indentado);
+    free(texto); free(indentado);
+    return r;
+}
+
+/* if (cond) { entao } else { senao }, e o ternário equivalente.
+ * cond já é um booleano do JS; senao pode ser NULL. */
+static Trecho *montar_if(const char *cond, Trecho *entao, Trecho *senao) {
+    char *sim = bloco_js(entao), *comando;
+    if (!senao) {
+        comando = formatar("if (%s) %s\n", cond, sim);
+    } else if (senao->eh_if) {
+        comando = formatar("if (%s) %s else %s", cond, sim, senao->comando);
+    } else {
+        char *nao = bloco_js(senao);
+        comando = formatar("if (%s) %s else %s\n", cond, sim, nao);
+        free(nao);
+    }
+    char *a = como_valor(entao);
+    char *b = senao ? como_valor(senao) : strdup("null");
+    Trecho *t = novo_trecho(comando, formatar("(%s ? %s : %s)", cond, a, b));
+    t->eh_if = 1;
+    free(sim); free(a); free(b);
+    liberar_trecho(entao); liberar_trecho(senao);
+    return t;
+}
+
+Trecho *gerar_if(const char *cond, Trecho *entao, Trecho *senao) {
+    char *c = formatar("rbVerdadeiro(%s)", cond);
+    Trecho *t = montar_if(c, entao, senao);
+    free(c);
+    return t;
+}
+
+Trecho *gerar_unless(const char *cond, Trecho *entao, Trecho *senao) {
+    char *c = formatar("!rbVerdadeiro(%s)", cond);
+    Trecho *t = montar_if(c, entao, senao);
+    free(c);
+    return t;
+}
+
+/* um padrão de "when": rbCasa(padrao, rb$caso), ligado aos anteriores por || */
+char *gerar_padrao(const char *anteriores, const char *padrao) {
+    char *p = classe_embutida(padrao);
+    char *r = anteriores ? formatar("%s || rbCasa(%s, rb$caso)", anteriores, p)
+                         : formatar("rbCasa(%s, rb$caso)", p);
+    free(p);
+    return r;
+}
+
+/* case sujeito ... end: o sujeito é avaliado uma vez só e guardado em rb$caso.
+ * "cadeia" são os when, já montados como if / else if. */
+Trecho *gerar_case(const char *sujeito, Trecho *cadeia) {
+    char *corpo = formatar("const rb$caso = %s;\n%s", sujeito, cadeia->comando);
+    char *indentado = indentar(corpo);
+    Trecho *t = novo_trecho(formatar("{\n%s}\n", indentado),
+                            formatar("((rb$caso) => %s)(%s)", cadeia->valor, sujeito));
+    free(corpo); free(indentado);
+    liberar_trecho(cadeia);
+    return t;
+}
+
+char *gerar_ternario(const char *cond, const char *sim, const char *nao) {
+    return formatar("(rbVerdadeiro(%s) ? %s : %s)", cond, sim, nao);
+}
+
+/* instrução if cond / instrução unless cond.
+ * A instrução já foi gerada quando o if aparece. Se ela criava uma variável
+ * ("let x = 1"), o let tem que sair de dentro do if: no Ruby x continua
+ * existindo (nil) quando a condição não vale. */
+Trecho *gerar_modificador(Trecho *instrucao, int negado, const char *cond) {
+    const char *c = instrucao->comando;
+    size_t prefixo = strncmp(c, "let ", 4) == 0 ? 4 : strncmp(c, "const ", 6) == 0 ? 6 : 0;
+    if (prefixo) {
+        const char *igual = strstr(c, " = ");
+        guardar_declaracoes(formatar("let %.*s;\n", (int)(igual - c - prefixo), c + prefixo));
+        char *comando = strdup(c + prefixo);
+        char *valor = formatar("(%.*s)", (int)strlen(comando) - 2, comando);   /* sem ";\n" */
+        free(instrucao->comando); free(instrucao->valor);
+        instrucao->comando = comando;
+        instrucao->valor = valor;
+    }
+    return negado ? gerar_unless(cond, instrucao, NULL) : gerar_if(cond, instrucao, NULL);
+}
+
+/* fim de um comando da lista: se não há if/case/while aberto, os "let"
+ * guardados saem antes dele */
+char *fechar_instrucao(Trecho *t) {
+    char *r = como_comandos(t);
+    liberar_trecho(t);
+    if (declaracoes && escopos[topo].profundidade == 0) {
+        char *tudo = juntar(declaracoes, r);
+        free(r); free(declaracoes);
+        declaracoes = NULL;
+        r = tudo;
+    }
+    return r;
+}
 
 /* Issue 8 */
 char *gerar_while(void) { return NULL; }
@@ -397,7 +591,10 @@ char *gerar_atribuicao_indice(void) { return NULL; }
 char *gerar_insercao(void) { return NULL; }
 
 /* Issue 10 */
-char *gerar_intervalo(void) { return NULL; }
+/* (adiantado pela issue 7, para "when 1..5") a..b e a...b */
+char *gerar_intervalo(const char *inicio, const char *fim, int exclusivo) {
+    return formatar("new RbRange(%s, %s%s)", inicio, fim, exclusivo ? ", true" : "");
+}
 
 /* (adiantado pela issue 5, para .class e .inspect) alvo.nome(args)
  * Chamada em objeto é sempre chamada de método, com ou sem parênteses:
@@ -484,6 +681,7 @@ char *gerar_var_classe(void) { return NULL; }
 
 %union {
   char *str;
+  struct Trecho *trecho;   /* issue 7: instrução como comando e como valor */
 }
 
 
@@ -557,6 +755,8 @@ char *gerar_var_classe(void) { return NULL; }
 %precedence ARGUMENTO_UNICO   /* só para %prec (não vem do léxico) */
 %precedence FECHA_PAR
 
+%right INTERROGACAO DOIS_PONTOS
+%nonassoc PONTO_PONTO TRES_PONTOS
 %left  OU_LOGICO
 %left  E_LOGICO
 %nonassoc IGUAL_IGUAL DIFERENTE
@@ -576,6 +776,9 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> atribuicao alvo
 %type <str> literal chamada_encadeada
 %type <str> expressao_relacional expressao_logica
+%type <str> valor lista_when ternario intervalo
+%type <trecho> instrucao modificador condicional senao senao_final
+%type <trecho> casos resto_casos corpo linhas
 
 
 %%
@@ -594,17 +797,24 @@ comandos : /* vazio */
              { $$ = juntar($1, $2); free($1); free($2); }
          ;
 
-/* Por enquanto só a linha em branco. As outras issues acrescentam aqui
- * as suas alternativas (ex.: comando : expressao FIMDELINHA). */
-comando  : FIMDELINHA
-             { $$ = strdup(""); }
-         | saida FIMDELINHA
-             { $$ = formatar("%s;\n", $1); free($1); }
-        | atribuicao FIMDELINHA
-             { $$ = formatar("%s;\n", $1); free($1); }
-         | expressao FIMDELINHA
-             { $$ = formatar("%s;\n", $1); free($1); }
-         ;
+/* Cada linha é uma instrução. As outras issues acrescentam as suas em
+ * "instrucao": assim elas podem ir dentro de um if ou ter um "if"/"unless" no
+ * fim (issue 7). */
+comando   : FIMDELINHA
+              { $$ = strdup(""); }
+          | instrucao FIMDELINHA
+              { $$ = fechar_instrucao($1); }
+          ;
+
+instrucao : saida
+              { $$ = trecho_expressao($1); }
+          | atribuicao
+              { $$ = trecho_atribuicao($1); }
+          | expressao
+              { $$ = trecho_expressao($1); }
+          | condicional
+          | modificador
+          ;
 
 /* ---- Issue 2: Strings e saída ----
  * regras: saida, string, partes_string, argumentos */
@@ -646,6 +856,9 @@ partes_string : /* vazio */
               | partes_string INTERP_INICIO expressao INTERP_FIM
                   { char *i = gerar_interpolacao($3);
                     $$ = juntar($1, i); free(i); free($1); free($3); }
+              | partes_string INTERP_INICIO condicional INTERP_FIM   /* issue 7 */
+                  { char *v = valor_de($3), *i = gerar_interpolacao(v);
+                    $$ = juntar($1, i); free(i); free(v); free($1); }
               ;
 
 /* ---- Issue 3: Aritmética ----
@@ -668,6 +881,8 @@ expressao : expressao MAIS expressao
               { $$ = gerar_unario($2); free($2); }
           | expressao_relacional   /* issue 6 */
           | expressao_logica       /* issue 6 */
+          | ternario               /* issue 7 */
+          | intervalo              /* issue 10 */
           | primario
           ;
 
@@ -685,18 +900,26 @@ primario  : NUMERO_INTEIRO
               { $$ = gerar_variavel($1); free($1); }
           | literal            /* issue 5 */
           | chamada_encadeada  /* issue 5 */
+          | ABRE_PAR condicional FECHA_PAR   /* issue 7 */
+              { char *v = valor_de($2); $$ = gerar_agrupamento(v); free(v); }
           ;
 
 /* ---- Issue 4: Variáveis e atribuições ----
  * regras: atribuicao, alvo
  * (o uso de uma variável numa expressão é IDENTIFICADOR/CONSTANTE em primario) */
 
-atribuicao : alvo IGUAL expressao
+atribuicao : alvo IGUAL valor
                { $$ = gerar_atribuicao($1, $3); free($1); free($3); }
-           | alvo MAIS_IGUAL expressao
+           | alvo MAIS_IGUAL valor
                { $$ = gerar_atribuicao_composta($1, "+", $3); free($1); free($3); }
-           | alvo MENOS_IGUAL expressao
+           | alvo MENOS_IGUAL valor
                { $$ = gerar_atribuicao_composta($1, "-", $3); free($1); free($3); }
+           ;
+
+/* o que pode ficar à direita do = (issue 7: if e case também têm valor) */
+valor      : expressao
+           | condicional
+               { $$ = valor_de($1); }
            ;
 
 /* o que pode ficar à esquerda do = (as issues 9 e 13 acrescentam x[i] e @x) */
@@ -747,6 +970,77 @@ expressao_logica
 /* ---- Issue 7: Condicionais ----
  * regras: condicional, senao, casos, ternario, modificador */
 
+/* abrir_bloco_js / fechar_bloco_js: variáveis criadas lá dentro continuam
+ * existindo depois do end, como no Ruby */
+condicional
+    : IF { abrir_bloco_js(); } expressao entao corpo senao END
+        { $$ = gerar_if($3, $5, $6); free($3);
+          guardar_declaracoes(fechar_bloco_js()); }
+    | UNLESS { abrir_bloco_js(); } expressao entao corpo senao_final END
+        { $$ = gerar_unless($3, $5, $6); free($3);
+          guardar_declaracoes(fechar_bloco_js()); }
+    | CASE { abrir_bloco_js(); } expressao fim_opcional casos END
+        { $$ = gerar_case($3, $5); free($3);
+          guardar_declaracoes(fechar_bloco_js()); }
+    ;
+
+entao        : FIMDELINHA
+             | THEN
+             ;
+
+fim_opcional : /* vazio */
+             | FIMDELINHA
+             ;
+
+senao        : senao_final
+             | ELSIF expressao entao corpo senao
+                 { $$ = gerar_if($2, $4, $5); free($2); }
+             ;
+
+senao_final  : /* vazio */
+                 { $$ = NULL; }
+             | ELSE corpo
+                 { $$ = $2; }
+             ;
+
+casos        : WHEN lista_when entao corpo resto_casos
+                 { $$ = montar_if($2, $4, $5); free($2); }
+             ;
+
+resto_casos  : senao_final
+             | casos
+             ;
+
+lista_when   : expressao
+                 { $$ = gerar_padrao(NULL, $1); free($1); }
+             | lista_when VIRGULA expressao
+                 { $$ = gerar_padrao($1, $3); free($1); free($3); }
+             ;
+
+/* linhas de dentro de um if/case; a última pode vir sem quebra de linha:
+ * if x then puts 1 end */
+corpo        : linhas
+             | linhas instrucao
+                 { $$ = juntar_trechos($1, $2); }
+             ;
+
+linhas       : /* vazio */
+                 { $$ = trecho_vazio(); }
+             | linhas FIMDELINHA
+             | linhas instrucao FIMDELINHA
+                 { $$ = juntar_trechos($1, $2); }
+             ;
+
+modificador  : instrucao IF expressao
+                 { $$ = gerar_modificador($1, 0, $3); free($3); }
+             | instrucao UNLESS expressao
+                 { $$ = gerar_modificador($1, 1, $3); free($3); }
+             ;
+
+ternario     : expressao INTERROGACAO expressao DOIS_PONTOS expressao
+                 { $$ = gerar_ternario($1, $3, $5); free($1); free($3); free($5); }
+             ;
+
 /* ---- Issue 8: Repetições ----
  * regras: repeticao, controle, bloco, parametros_bloco */
 
@@ -755,6 +1049,13 @@ expressao_logica
 
 /* ---- Issue 10: Ranges e iteração ----
  * regras: intervalo, chamada_encadeada */
+
+/* (adiantado pela issue 7, para "when 1..5") */
+intervalo : expressao PONTO_PONTO expressao
+              { $$ = gerar_intervalo($1, $3, 0); free($1); free($3); }
+          | expressao TRES_PONTOS expressao
+              { $$ = gerar_intervalo($1, $3, 1); free($1); free($3); }
+          ;
 
 /* (adiantado pela issue 5) obj.metodo, obj.metodo(), obj.metodo(a, b) */
 chamada_encadeada : primario PONTO IDENTIFICADOR
