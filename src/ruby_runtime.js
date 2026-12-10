@@ -394,8 +394,22 @@ function rbFormat(fmt, ...args) {
   });
 }
 Object.assign(rbMetodos, {
-  each: rbCada, map: rbMapear, select: rbSelecionar, reject: rbRejeitar, count: rbContar,
-  sum: rbSomar, shift: rbShift, 'empty?': rbVazio, 'cover?': rbCobre, 'between?': rbEntre, max: rbMax,
+  each: rbCada,
+  map: rbMapear,
+  select: rbSelecionar,
+  reject: rbRejeitar,
+  count: rbContar,
+  sum: rbSomar,
+  shift: rbShift,
+  'empty?': rbVazio,
+  'cover?': rbCobre,
+  'between?': rbEntre,
+  max: rbMax,
+  to_a: (a) => {
+    if (a instanceof RbRange) return a.toArray();
+    if (Array.isArray(a)) return a.slice();
+    return [a];
+  },
 });
 
 // ---- Issue 11: Métodos e parâmetros ----
