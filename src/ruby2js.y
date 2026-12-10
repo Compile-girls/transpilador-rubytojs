@@ -574,13 +574,198 @@ char *fechar_instrucao(Trecho *t) {
 }
 
 /* Issue 8 */
-char *gerar_while(void) { return NULL; }
-char *gerar_until(void) { return NULL; }
-char *gerar_for(void) { return NULL; }
-char *gerar_break(void) { return NULL; }
-char *gerar_next(void) { return NULL; }
-char *gerar_redo(void) { return NULL; }
-char *gerar_bloco(void) { return NULL; }
+/* Issue 8: repeticoes e blocos.
+ * Trechos preservam comandos de varias linhas e permitem reutilizar o corpo
+ * das condicionais. O callback usa return para next e sinais internos para
+ * break/redo (tratados por rbCada no runtime). */
+
+
+enum {
+    CONTEXTO_LACO,
+    CONTEXTO_BLOCO
+};
+
+typedef struct {
+    int tipo;
+    unsigned int id;
+} Contexto;
+
+#define MAX_CONTEXTOS 256
+
+static Contexto pilha_contextos[MAX_CONTEXTOS];
+static int topo_contextos = -1;
+static unsigned int proximo_id_laco = 1;
+
+static void empilhar_contexto(int tipo) {
+    if (topo_contextos >= MAX_CONTEXTOS - 1) {
+        fprintf(stderr, "Erro: limite de contextos excedido.\n");
+        exit(EXIT_FAILURE);
+    }
+
+    pilha_contextos[++topo_contextos].tipo = tipo;
+
+    if (tipo == CONTEXTO_LACO) {
+        pilha_contextos[topo_contextos].id = proximo_id_laco++;
+    } else {
+        pilha_contextos[topo_contextos].id = 0;
+    }
+}
+
+static void desempilhar_contexto(void) {
+    if (topo_contextos >= 0) {
+        topo_contextos--;
+    }
+}
+
+static Contexto *contexto_atual(void) {
+    if (topo_contextos < 0) {
+        return NULL;
+    }
+
+    return &pilha_contextos[topo_contextos];
+}
+
+char *gerar_while(const char *cond, Trecho *corpo) {
+    Contexto *ctx = contexto_atual();
+    unsigned int id = ctx ? ctx->id : 0;
+
+    char *texto = como_comandos(corpo);
+    char *ind = indentar(texto);
+
+    char *miolo = formatar(
+        "rbRedo%u: do {\n%s  break rbRedo%u;\n} while (true);\n",
+        id, ind, id
+    );
+
+    char *ind_miolo = indentar(miolo);
+
+    char *r = formatar(
+        "rbLoop%u: while (rbVerdadeiro(%s)) {\n%s}\n",
+        id, cond, ind_miolo
+    );
+
+    free(texto);
+    free(ind);
+    free(miolo);
+    free(ind_miolo);
+    liberar_trecho(corpo);
+
+    return r;
+}
+
+char *gerar_until(const char *cond, Trecho *corpo) {
+    Contexto *ctx = contexto_atual();
+    unsigned int id = ctx ? ctx->id : 0;
+
+    char *texto = como_comandos(corpo);
+    char *ind = indentar(texto);
+
+    char *miolo = formatar(
+        "rbRedo%u: do {\n%s  break rbRedo%u;\n} while (true);\n",
+        id, ind, id
+    );
+
+    char *ind_miolo = indentar(miolo);
+
+    char *r = formatar(
+        "rbLoop%u: while (!rbVerdadeiro(%s)) {\n%s}\n",
+        id, cond, ind_miolo
+    );
+
+    free(texto);
+    free(ind);
+    free(miolo);
+    free(ind_miolo);
+    liberar_trecho(corpo);
+
+    return r;
+}
+
+char *gerar_for(const char *nome, const char *colecao, Trecho *corpo) {
+    Contexto *ctx = contexto_atual();
+    unsigned int id = ctx ? ctx->id : 0;
+
+    char *texto = como_comandos(corpo);
+    char *ind = indentar(texto);
+    char *js = nome_js(nome);
+
+    char *miolo = formatar(
+        "rbRedo%u: do {\n%s  break rbRedo%u;\n} while (true);\n",
+        id, ind, id
+    );
+
+    char *ind_miolo = indentar(miolo);
+
+    char *r = formatar(
+        "rbLoop%u: for (let %s of %s) {\n%s}\n",
+        id, js, colecao, ind_miolo
+    );
+
+    free(texto);
+    free(ind);
+    free(js);
+    free(miolo);
+    free(ind_miolo);
+    liberar_trecho(corpo);
+
+    return r;
+}
+char *gerar_break(void) {
+    Contexto *ctx = contexto_atual();
+
+    if (!ctx) {
+        return strdup("break;");
+    }
+
+    if (ctx->tipo == CONTEXTO_BLOCO) {
+        return strdup("throw rbBreak;");
+    }
+
+    return formatar("break rbLoop%u;", ctx->id);
+}
+
+char *gerar_next(void) {
+    Contexto *ctx = contexto_atual();
+
+    if (!ctx) {
+        return strdup("continue;");
+    }
+
+    if (ctx->tipo == CONTEXTO_BLOCO) {
+        return strdup("return;");
+    }
+
+    return formatar("continue rbLoop%u;", ctx->id);
+}
+
+char *gerar_redo(void) {
+    Contexto *ctx = contexto_atual();
+
+    if (!ctx) {
+        return strdup("/* redo */ continue;");
+    }
+
+    if (ctx->tipo == CONTEXTO_BLOCO) {
+        return strdup("throw rbRedo;");
+    }
+
+    return formatar("continue rbRedo%u;", ctx->id);
+}
+
+static void declarar_parametros_bloco(const char *lista) {
+    if (!lista || !*lista) return;
+    char *copia = strdup(lista), *save = NULL;
+    for (char *p = strtok_r(copia, ",", &save); p; p = strtok_r(NULL, ",", &save)) {
+        while (*p == ' ') p++;
+        if (*p) declarar_variavel(p);
+    }
+    free(copia);
+}
+char *gerar_bloco(const char *parametros, Trecho *corpo) {
+    char *texto = como_comandos(corpo), *ind = indentar(texto);
+    char *r = formatar("function(%s) {\n%s}", parametros ? parametros : "", ind);
+    free(texto); free(ind); liberar_trecho(corpo); return r;
+}
 
 /* Issue 9 */
 char *gerar_vetor(void) { return NULL; }
@@ -776,9 +961,9 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> atribuicao alvo
 %type <str> literal chamada_encadeada
 %type <str> expressao_relacional expressao_logica
-%type <str> valor lista_when ternario intervalo
+%type <str> valor lista_when ternario intervalo parametros_bloco bloco repeticao
 %type <trecho> instrucao modificador condicional senao senao_final
-%type <trecho> casos resto_casos corpo linhas
+%type <trecho> casos resto_casos corpo linhas controle
 
 
 %%
@@ -814,6 +999,8 @@ instrucao : saida
               { $$ = trecho_expressao($1); }
           | condicional
           | modificador
+          | repeticao { $$ = trecho_expressao($1); }
+          | controle { $$ = $1; }
           ;
 
 /* ---- Issue 2: Strings e saída ----
@@ -1042,7 +1229,86 @@ ternario     : expressao INTERROGACAO expressao DOIS_PONTOS expressao
              ;
 
 /* ---- Issue 8: Repetições ----
- * regras: repeticao, controle, bloco, parametros_bloco */
+ * while/until/for aceitam corpo em linhas; controles são comandos próprios.
+ * Os blocos são anexados a chamadas de método (ex.: itens.each do |x|). */
+repeticao : WHILE expressao entao
+              {
+                  abrir_bloco_js();
+                  empilhar_contexto(CONTEXTO_LACO);
+              }
+              corpo END
+              {
+                  $$ = gerar_while($2, $5);
+                  guardar_declaracoes(fechar_bloco_js());
+                  desempilhar_contexto();
+                  free($2);
+              }
+          | UNTIL expressao entao
+              {
+                  abrir_bloco_js();
+                  empilhar_contexto(CONTEXTO_LACO);
+              }
+              corpo END
+              {
+                  $$ = gerar_until($2, $5);
+                  guardar_declaracoes(fechar_bloco_js());
+                  desempilhar_contexto();
+                  free($2);
+              }
+          | FOR IDENTIFICADOR IN expressao entao
+              {
+                  abrir_bloco_js();
+                  empilhar_contexto(CONTEXTO_LACO);
+              }
+              corpo END
+              {
+                  $$ = gerar_for($2, $4, $7);
+                  guardar_declaracoes(fechar_bloco_js());
+                  desempilhar_contexto();
+                  free($2);
+                  free($4);
+              }
+          ;
+
+controle : BREAK { $$ = trecho_expressao(gerar_break()); }
+         | NEXT  { $$ = trecho_expressao(gerar_next()); }
+         | REDO  { $$ = trecho_expressao(gerar_redo()); }
+         ;
+
+parametros_bloco : /* vazio */ { $$ = strdup(""); }
+                 | BARRA IDENTIFICADOR BARRA { $$ = nome_js($2); free($2); }
+                 | BARRA IDENTIFICADOR VIRGULA IDENTIFICADOR BARRA
+                     { char *a = nome_js($2), *b = nome_js($4);
+                       $$ = formatar("%s, %s", a, b); free(a); free(b); free($2); free($4); }
+                 ;
+
+bloco : DO parametros_bloco
+        {
+            empilhar_contexto(CONTEXTO_BLOCO);
+            abrir_escopo(ESCOPO_BLOCO);
+            declarar_parametros_bloco($2);
+        }
+        corpo END
+        {
+            $$ = gerar_bloco($2, $4);
+            free($2);
+            fechar_escopo();
+            desempilhar_contexto();
+        }
+      | ABRE_CHAVE parametros_bloco
+        {
+            empilhar_contexto(CONTEXTO_BLOCO);
+            abrir_escopo(ESCOPO_BLOCO);
+            declarar_parametros_bloco($2);
+        }
+        corpo FECHA_CHAVE
+        {
+            $$ = gerar_bloco($2, $4);
+            free($2);
+            fechar_escopo();
+            desempilhar_contexto();
+        }
+      ;
 
 /* ---- Issue 9: Arrays e hashes ----
  * regras: vetor, hash, pares, par, indexacao, chamada */
@@ -1058,7 +1324,17 @@ intervalo : expressao PONTO_PONTO expressao
           ;
 
 /* (adiantado pela issue 5) obj.metodo, obj.metodo(), obj.metodo(a, b) */
-chamada_encadeada : primario PONTO IDENTIFICADOR
+chamada_encadeada : primario PONTO IDENTIFICADOR bloco
+                      { if (strcmp($3, "each") == 0)
+                            $$ = formatar("rbCada(%s, %s)", $1, $4);
+                        else $$ = formatar("rbChamar(%s, '%s', %s)", $1, $3, $4);
+                        free($1); free($3); free($4); }
+                  | primario PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR bloco
+                      { if (strcmp($3, "each") == 0)
+                            $$ = formatar("rbCada(%s, %s)", $1, $6);
+                        else $$ = formatar("rbChamar(%s, '%s', %s)", $1, $3, $6);
+                        free($1); free($3); free($6); }
+                  | primario PONTO IDENTIFICADOR
                       { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }
                   | primario PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR
                       { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }

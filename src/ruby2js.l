@@ -21,6 +21,7 @@
 static int ultimo = 0;        /* último token devolvido (0 = nenhum ainda) */
 static int fim_enviado = 0;   /* FIMARQUIVO já foi devolvido? */
 int aninhamento = 0;          /* profundidade de ( [ { abertos */
+static int chaves_abertas = 0; /* chaves usadas por blocos: permitem FIMDELINHA */
 static int ternarios = 0;     /* "?" ainda sem o ":" (issue 7) */
 
 #define DEVOLVE(t) do { ultimo = (t); return (t); } while (0)
@@ -138,7 +139,7 @@ ESPACO      [ \t]
                  /* só vira FIMDELINHA quando termina um comando: ignorada
                   * dentro de ( [ {, no começo do arquivo, em linhas vazias
                   * e depois de operador, vírgula ou = */
-                 if (aninhamento > 0 || ultimo == 0 || ultimo == FIMDELINHA
+                 if (aninhamento > chaves_abertas || ultimo == 0 || ultimo == FIMDELINHA
                      || continua_linha(ultimo)) {
                      /* ignora */
                  } else {
@@ -339,6 +340,18 @@ ESPACO      [ \t]
 
   /* ---- Issue 8: Repetições ----
    * tokens: WHILE, UNTIL, FOR, IN, DO, BREAK, NEXT, REDO, BARRA */
+<INITIAL,INTERP>"while"  { DEVOLVE(WHILE); }
+<INITIAL,INTERP>"until"  { DEVOLVE(UNTIL); }
+<INITIAL,INTERP>"for"    { DEVOLVE(FOR); }
+<INITIAL,INTERP>"in"     { DEVOLVE(IN); }
+<INITIAL,INTERP>"do"     { DEVOLVE(DO); }
+<INITIAL,INTERP>"break"  { DEVOLVE(BREAK); }
+<INITIAL,INTERP>"next"   { DEVOLVE(NEXT); }
+<INITIAL,INTERP>"redo"   { DEVOLVE(REDO); }
+<INITIAL,INTERP>"|"      { DEVOLVE(BARRA); }
+<INITIAL,INTERP>"{"      { aninhamento++; chaves_abertas++; DEVOLVE(ABRE_CHAVE); }
+<INITIAL,INTERP>"}"      { if (aninhamento > 0) aninhamento--; if (chaves_abertas > 0) chaves_abertas--; DEVOLVE(FECHA_CHAVE); }
+
 
   /* ---- Issue 9: Arrays e hashes ----
    * tokens: ABRE_COL, FECHA_COL, ABRE_CHAVE, FECHA_CHAVE, ROTULO, INSERE,

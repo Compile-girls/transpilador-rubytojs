@@ -303,9 +303,24 @@ function rbVazio(c) {
 }
 // Itera arrays e ranges com fn(x) e hashes com fn(chave, valor)
 function _pares(col) { return col instanceof RbHash ? col.entries() : col instanceof RbRange ? col.toArray() : col; }
+const rbBreak = Symbol('ruby-break');
+const rbRedo = Symbol('ruby-redo');
 function rbCada(col, fn) {
-  if (col instanceof RbHash) col.entries().forEach(([k, v]) => fn(k, v));
-  else _pares(col).forEach((x) => fn(x));
+  const itens = col instanceof RbHash ? col.entries() : _pares(col);
+  for (const item of itens) {
+    let repetir = true;
+    while (repetir) {
+      repetir = false;
+      try {
+        if (col instanceof RbHash) fn(item[0], item[1]);
+        else fn(item);
+      } catch (sinal) {
+        if (sinal === rbBreak) return col;
+        if (sinal === rbRedo) repetir = true;
+        else throw sinal;
+      }
+    }
+  }
   return col;
 }
 function rbMapear(col, fn) {
@@ -610,7 +625,7 @@ module.exports = {
   RbHash, rbIndice, rbDefinirIndice, rbPrimeiro, rbTamanho, rbJuntar, rbInserir, rbIncluir,
   rbRemover, rbDup, rbTomar,
   // issue 10
-  RbRange, rbCobre, rbEntre, rbVazio, rbCada, rbMapear, rbSelecionar, rbRejeitar, rbContar,
+  RbRange, rbCobre, rbEntre, rbVazio, rbCada, rbBreak, rbRedo, rbMapear, rbSelecionar, rbRejeitar, rbContar,
   rbSomar, rbShift, rbFormat, rbMax,
   // issue 11
   rbGets, rbChomp, rbStrip, rbSplit, rbParaI, rbParaF, rbDowncase, rbUpcase, rbTr,
