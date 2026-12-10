@@ -211,7 +211,12 @@ class RbHash {
   get(k) {
     k = RbHash._k(k);
     if (this.mapa.has(k)) return this.mapa.get(k);
-    if (this.proc) return this.proc(this, k);
+    if (this.proc) {
+      // O bloco gerado ainda não devolve o valor da última linha (retorno implícito
+      // é da issue 11): se não devolveu nada, vale o que o bloco gravou em h[k]
+      const r = this.proc(this, k);
+      return r !== undefined ? r : (this.mapa.has(k) ? this.mapa.get(k) : null);
+    }
     return this.padrao;
   }
   set(k, v) { this.mapa.set(RbHash._k(k), v); return v; }
@@ -226,11 +231,15 @@ class RbHash {
       this.entries().every(([k, v]) => o.has(k) && rbIgual(v, o.get(k)));
   }
   inspect() {
-    if (this.size === 0) return '{}';
-    const partes = this.entries().map(([k, v]) =>
-      k instanceof RbSimbolo ? k.nome + ': ' + rbInspect(v) : rbInspect(k) + ' => ' + rbInspect(v));
-    return '{' + partes.join(', ') + '}';
-  }
+  if (this.size === 0) return '{}';
+
+  const partes = this.entries().map(([k, v]) =>
+    rbInspect(k) + '=>' + rbInspect(v)
+  );
+
+  return '{' + partes.join(', ') + '}';
+}
+
 }
 function rbIndice(o, i) {
   if (o instanceof RbHash) return o.get(i);
@@ -246,7 +255,10 @@ function rbDefinirIndice(o, i, v) {
   o[k] = v;
   return v;
 }
-function rbPrimeiro(c) { return c instanceof RbRange ? c.inicio : (c[0] === undefined ? null : c[0]); }
+function rbPrimeiro(c, n) { // first e first(n)
+  if (n !== undefined) return rbTomar(c instanceof RbRange ? c.toArray() : c, n);
+  return c instanceof RbRange ? c.inicio : (c[0] === undefined ? null : c[0]);
+}
 function rbTamanho(c) {
   if (c instanceof RbHash) return c.size;
   if (c instanceof RbRange) return c.toArray().length;

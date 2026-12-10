@@ -24,6 +24,12 @@ int aninhamento = 0;          /* profundidade de ( [ { abertos */
 static int chaves_abertas = 0; /* chaves usadas por blocos: permitem FIMDELINHA */
 static int ternarios = 0;     /* "?" ainda sem o ":" (issue 7) */
 
+/* pilha das { abertas: 1 = bloco, 0 = hash (issue 9). Serve para o } saber se
+ * fecha um bloco (chaves_abertas--) ou um hash */
+#define MAX_CHAVES 256
+static char pilha_chaves[MAX_CHAVES];
+static int  topo_chaves = 0;
+
 #define DEVOLVE(t) do { ultimo = (t); return (t); } while (0)
 
 /* depois do nome que vem após um ponto, volta ao estado anterior (issue 5) */
@@ -74,7 +80,7 @@ static int termina_valor(int t) {
         case NUMERO_INTEIRO: case NUMERO_DECIMAL: case STRING: case STRING_FIM:
         case SIMBOLO: case VERDADEIRO: case FALSO: case NIL:
         case IDENTIFICADOR: case CONSTANTE: case VAR_INSTANCIA: case VAR_GLOBAL:
-        case VAR_CLASSE: case SELF: case END:
+        case VAR_CLASSE: case SELF: case END: case LISTA_PALAVRAS:
         case FECHA_PAR: case FECHA_COL: case FECHA_CHAVE:
             return 1;
         default:
@@ -88,6 +94,14 @@ static int dois_pontos_do_ternario(void) {
     if (ternarios == 0 || !termina_valor(ultimo)) return 0;
     ternarios--;
     return 1;
+}
+
+/* conteúdo de %w[...] ou %w(...): tira o "%w" e o par de delimitadores (issue 9) */
+static char *texto_palavras(const char *t, int n) {
+    char *r = malloc((size_t)n);
+    memcpy(r, t + 3, (size_t)(n - 4));
+    r[n - 4] = '\0';
+    return r;
 }
 
 /* Depois destes tokens a quebra de linha NÃO termina o comando */
@@ -349,13 +363,60 @@ ESPACO      [ \t]
 <INITIAL,INTERP>"next"   { DEVOLVE(NEXT); }
 <INITIAL,INTERP>"redo"   { DEVOLVE(REDO); }
 <INITIAL,INTERP>"|"      { DEVOLVE(BARRA); }
-<INITIAL,INTERP>"{"      { aninhamento++; chaves_abertas++; DEVOLVE(ABRE_CHAVE); }
-<INITIAL,INTERP>"}"      { if (aninhamento > 0) aninhamento--; if (chaves_abertas > 0) chaves_abertas--; DEVOLVE(FECHA_CHAVE); }
 
+  /* (as chaves { } da issue 8 ficam na issue 9, junto com o hash) */
 
   /* ---- Issue 9: Arrays e hashes ----
    * tokens: ABRE_COL, FECHA_COL, ABRE_CHAVE, FECHA_CHAVE, ROTULO, INSERE,
-   *   LISTA_PALAVRAS */
+   *   LISTA_PALAVRAS (e SETA_HASH, adiantado da issue 15, para "a" => 1) */
+
+  /* [ ] contam em aninhamento: a quebra de linha dentro deles não termina o comando */
+<INITIAL,INTERP>"["      { aninhamento++; DEVOLVE(ABRE_COL); }
+<INITIAL,INTERP>"]"      { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_COL); }
+
+  /* { depois de um valor (x.each {, foo() {) abre um BLOCO; em qualquer outro
+   * lugar (= , ( [ << e começo de comando) abre um HASH. Os dois usam o mesmo
+   * token; a gramática sabe qual é pela posição. Só o bloco entra em
+   * chaves_abertas: dentro dele a quebra de linha ainda termina o comando, e
+   * dentro do hash não (hash multilinha). */
+<INITIAL,INTERP>"{" {
+                 int bloco = termina_valor(ultimo);
+                 if (topo_chaves < MAX_CHAVES) pilha_chaves[topo_chaves++] = (char)bloco;
+                 aninhamento++;
+                 if (bloco) chaves_abertas++;
+                 DEVOLVE(ABRE_CHAVE);
+               }
+<INITIAL,INTERP>"}" {
+                 int bloco = topo_chaves > 0 && pilha_chaves[--topo_chaves];
+                 if (aninhamento > 0) aninhamento--;
+                 if (bloco && chaves_abertas > 0) chaves_abertas--;
+                 DEVOLVE(FECHA_CHAVE);
+               }
+
+  /* lista << x (o << vence < e <= por ser mais longo) */
+<INITIAL,INTERP>"<<"     { DEVOLVE(INSERE); }
+
+  /* "chave" => valor (a regra é da issue 15, adiantada: o => vence o = e o >) */
+<INITIAL,INTERP>"=>"     { DEVOLVE(SETA_HASH); }
+
+  /* rótulo de hash e de argumento nomeado: "nome:" colado no nome e NÃO seguido de
+   * outro ":" (Foo::Bar não é rótulo). Vale também para "produto:," (sem valor).
+   * Vence as palavras reservadas por ser mais longo (if: 1). O texto vai sem o ":".
+   * Num ternário escreva espaço antes do ":" (a ? b : c), senão b: vira rótulo. */
+<INITIAL,INTERP>[A-Za-z_]{IDENT_CHAR}*[?!]?":"/[^:] {
+                 yylval.str = strdup(yytext);
+                 yylval.str[yyleng - 1] = '\0';
+                 DEVOLVE(ROTULO);
+               }
+
+  /* %w[a b c] e %w(a b c): lista de palavras. Depois de um valor o % é resto
+   * (x %w[1]): devolve o % e lê o resto de novo. O texto vai sem %w e sem os
+   * delimitadores; a gramática separa as palavras. */
+<INITIAL,INTERP>"%w"(\[[^\]]*\]|\([^)]*\)) {
+                 if (termina_valor(ultimo)) { yyless(1); DEVOLVE(RESTO); }
+                 yylval.str = texto_palavras(yytext, yyleng);
+                 DEVOLVE(LISTA_PALAVRAS);
+               }
 
   /* ---- Issue 10: Ranges e iteração ----
    * tokens: PONTO_PONTO, TRES_PONTOS */

@@ -30,7 +30,17 @@ t('menos unário mantém o tipo', () => { assert.strictEqual(rt.rbNegar(5), -5);
 t('+ e - com Float (rbSomarOp, rbSubtrairOp)', () => { assert.strictEqual(s(rt.rbSomarOp(rbFloat(2.5), rbFloat(2.5))), '5.0'); assert.strictEqual(s(rt.rbSubtrairOp(rbFloat(5), 5)), '0.0'); assert.strictEqual(rt.rbSomarOp(2, 3), 5); });
 // issue 5
 t('class', () => { assert.strictEqual(s(rbClasse(150)), 'Integer'); assert.strictEqual(s(rbClasse(rbFloat(150.75))), 'Float'); assert.strictEqual(s(rbClasse(null)), 'NilClass'); });
-t('inspect', () => { assert.strictEqual(rbInspect(['a', rbSimbolo('b'), null]), '["a", :b, nil]'); assert.strictEqual(rbInspect(RbHash.de([[rbSimbolo('a'), 1], ['k', 2]])), '{a: 1, "k" => 2}'); });
+t('inspect', () => {
+  assert.strictEqual(
+    rbInspect(['a', rbSimbolo('b'), null]),
+    '["a", :b, nil]'
+  );
+
+  assert.strictEqual(
+    rbInspect(RbHash.de([[rbSimbolo('a'), 1], ['k', 2]])),
+    '{:a=>1, "k"=>2}'
+  );
+});
 t('class de uma classe é Class', () => assert.strictEqual(s(rbClasse(rbClasse(1))), 'Class'));
 t('inspect escapa #{ como o Ruby', () => { assert.strictEqual(rbInspect('#{x} # só'), '"\\#{x} # só"'); });
 // issue 6
@@ -55,6 +65,7 @@ t('shift em vazio', () => assert.strictEqual(rt.rbShift([]), null));
 t('strings', () => { assert.strictEqual(rt.rbChomp('ab\n'), 'ab'); assert.deepStrictEqual(rt.rbSplit(' a  b '), ['a', 'b']); assert.deepStrictEqual(rt.rbSplit('a,b,,', ','), ['a', 'b']); assert.strictEqual(rt.rbParaI('12abc'), 12); assert.strictEqual(rt.rbParaI('abc'), 0); assert.strictEqual(s(rt.rbParaF('3.5x')), '3.5'); assert.strictEqual(rt.rbTr('1.50', '.', ','), '1,50'); });
 // issue 12
 t('rbChamar e &:sym', () => { assert.deepStrictEqual([' a ', 'b '].map(rt.rbBlocoSimbolo('strip')), ['a', 'b']); assert.strictEqual(rt.rbChamar([1, 2], 'size'), 2); });
+t('first(n) e bloco sem retorno (issue 9)', () => { assert.deepStrictEqual(rt.rbPrimeiro([1, 2, 3], 2), [1, 2]); assert.strictEqual(rt.rbPrimeiro([]), null); const h = rt.rbHashComPadrao((hh, k) => { hh.set(k, []); }); rt.rbIndice(h, 'x').push(1); assert.deepStrictEqual(rt.rbIndice(h, 'x'), [1]); });
 t('hash com bloco', () => { const h = rt.rbHashComPadrao((hh, k) => hh.set(k, [])); rt.rbIndice(h, 'x').push(1); assert.deepStrictEqual(rt.rbIndice(h, 'x'), [1]); });
 // issue 14
 t('operadores', () => { class V { constructor(x) { this.x = x; } op_mais(o) { return new V(this.x + o.x); } } assert.strictEqual(rt.rbSomarOp(new V(1), new V(2)).x, 3); assert.strictEqual(rt.rbSomarOp(1, 2), 3); assert.throws(() => rt.rbSomarOp('a', 1), /implicit conversion/); });
