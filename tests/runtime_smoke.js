@@ -31,6 +31,8 @@ t('+ e - com Float (rbSomarOp, rbSubtrairOp)', () => { assert.strictEqual(s(rt.r
 // issue 5
 t('class', () => { assert.strictEqual(s(rbClasse(150)), 'Integer'); assert.strictEqual(s(rbClasse(rbFloat(150.75))), 'Float'); assert.strictEqual(s(rbClasse(null)), 'NilClass'); });
 t('inspect', () => { assert.strictEqual(rbInspect(['a', rbSimbolo('b'), null]), '["a", :b, nil]'); assert.strictEqual(rbInspect(RbHash.de([[rbSimbolo('a'), 1], ['k', 2]])), '{a: 1, "k" => 2}'); });
+t('class de uma classe é Class', () => assert.strictEqual(s(rbClasse(rbClasse(1))), 'Class'));
+t('inspect escapa #{ como o Ruby', () => { assert.strictEqual(rbInspect('#{x} # só'), '"\\#{x} # só"'); });
 // issue 6
 t('0 e "" são verdadeiros', () => { assert(rbVerdadeiro(0)); assert(rbVerdadeiro('')); assert(!rbVerdadeiro(null)); });
 t('igualdade', () => { assert(rbIgual(1, rbFloat(1))); assert(rbIgual([1, 2], [1, 2])); assert(!rbIgual(null, false)); });

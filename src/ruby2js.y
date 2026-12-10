@@ -327,10 +327,20 @@ char *gerar_atribuicao_composta(const char *nome, const char *op, const char *ex
     return r;
 }
 
-/* Issue 5 */
-char *gerar_booleano(void) { return NULL; }
-char *gerar_nil(void) { return NULL; }
-char *gerar_simbolo(void) { return NULL; }
+/* ---- Issue 5: tipos e valores ----
+ * true e false são os booleanos do JS e nil é null. */
+char *gerar_booleano(int valor) {
+    return strdup(valor ? "true" : "false");
+}
+
+char *gerar_nil(void) {
+    return strdup("null");
+}
+
+/* :nome -> rbSimbolo('nome'); o mesmo nome devolve sempre o mesmo objeto */
+char *gerar_simbolo(const char *nome) {
+    return formatar("rbSimbolo('%s')", nome);
+}
 
 /* Issue 6 */
 char *gerar_comparacao(void) { return NULL; }
@@ -363,7 +373,16 @@ char *gerar_insercao(void) { return NULL; }
 
 /* Issue 10 */
 char *gerar_intervalo(void) { return NULL; }
-char *gerar_chamada_metodo(void) { return NULL; }
+
+/* (adiantado pela issue 5, para .class e .inspect) alvo.nome(args)
+ * Chamada em objeto é sempre chamada de método, com ou sem parênteses:
+ *   obj.nome  e  obj.nome()  ->  rbChamar(obj, 'nome')
+ * O runtime escolhe entre o método do objeto e a tabela rbMetodos.
+ * args NULL = sem argumentos. */
+char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args) {
+    if (args) return formatar("rbChamar(%s, '%s', %s)", alvo, nome, args);
+    return formatar("rbChamar(%s, '%s')", alvo, nome);
+}
 
 /* Issue 11 */
 char *gerar_metodo(void) { return NULL; }
@@ -529,6 +548,7 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> saida nome_saida argumentos string partes_string
 %type <str> expressao primario
 %type <str> atribuicao alvo
+%type <str> literal chamada_encadeada
 
 
 %%
@@ -634,6 +654,8 @@ primario  : NUMERO_INTEIRO
               { $$ = gerar_variavel($1); free($1); }
           | CONSTANTE
               { $$ = gerar_variavel($1); free($1); }
+          | literal            /* issue 5 */
+          | chamada_encadeada  /* issue 5 */
           ;
 
 /* ---- Issue 4: Variáveis e atribuições ----
@@ -656,6 +678,16 @@ alvo       : IDENTIFICADOR
 /* ---- Issue 5: Tipos e valores ----
  * regras: literal */
 
+literal : VERDADEIRO
+            { $$ = gerar_booleano(1); }
+        | FALSO
+            { $$ = gerar_booleano(0); }
+        | NIL
+            { $$ = gerar_nil(); }
+        | SIMBOLO
+            { $$ = gerar_simbolo($1); free($1); }
+        ;
+
 /* ---- Issue 6: Operadores relacionais e lógicos ----
  * regras: expressao_logica, expressao_relacional */
 
@@ -670,6 +702,15 @@ alvo       : IDENTIFICADOR
 
 /* ---- Issue 10: Ranges e iteração ----
  * regras: intervalo, chamada_encadeada */
+
+/* (adiantado pela issue 5) obj.metodo, obj.metodo(), obj.metodo(a, b) */
+chamada_encadeada : primario PONTO IDENTIFICADOR
+                      { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }
+                  | primario PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR
+                      { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }
+                  | primario PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR
+                      { $$ = gerar_chamada_metodo($1, $3, $5); free($1); free($3); free($5); }
+                  ;
 
 /* ---- Issue 11: Métodos e parâmetros ----
  * regras: definicao_metodo, parametros, parametro, retorno,

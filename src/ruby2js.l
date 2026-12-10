@@ -24,6 +24,9 @@ int aninhamento = 0;          /* profundidade de ( [ { abertos */
 
 #define DEVOLVE(t) do { ultimo = (t); return (t); } while (0)
 
+/* depois do nome que vem após um ponto, volta ao estado anterior (issue 5) */
+#define SAI_METODO() do { if (YY_START == METODO) yy_pop_state(); } while (0)
+
 /* ---- strings (issue 2) ---- */
 
 /* pedaço de texto dentro de "..." (escapes já resolvidos) */
@@ -63,6 +66,20 @@ static char *texto_numero(const char *t, int decimal) {
     return r;
 }
 
+/* 1 se o token termina um valor: um "-" logo depois é subtração (issue 5) */
+static int termina_valor(int t) {
+    switch (t) {
+        case NUMERO_INTEIRO: case NUMERO_DECIMAL: case STRING: case STRING_FIM:
+        case SIMBOLO: case VERDADEIRO: case FALSO: case NIL:
+        case IDENTIFICADOR: case CONSTANTE: case VAR_INSTANCIA: case VAR_GLOBAL:
+        case VAR_CLASSE: case SELF: case END:
+        case FECHA_PAR: case FECHA_COL: case FECHA_CHAVE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 /* Depois destes tokens a quebra de linha NÃO termina o comando */
 static int continua_linha(int t) {
     switch (t) {
@@ -85,7 +102,7 @@ static int continua_linha(int t) {
  * ter #{ } e, dentro dele, outra string, e assim por diante. */
 %x ESTADO_STRING
 %x INTERP
-%s METODO
+%x METODO
 
 /* padrões com nome */
 DIGITO      [0-9]
@@ -178,7 +195,7 @@ ESPACO      [ \t]
    * Valem também dentro de #{ } (estado INTERP). O Flex escolhe o casamento
    * mais longo: 15_000 é um número só e 2**3 vira 2, ELEVADO, 3 (** vence *).
    * O menos NÃO faz parte do número: -5 chega como MENOS, NUMERO_INTEIRO e o
-   * menos unário é resolvido na gramática. */
+   * menos unário é resolvido na gramática (única exceção: -5.class, issue 5). */
 
   /* decimal: dígitos dos dois lados do ponto (0.5, 200.0). 5. e .5 não são
    * decimais: 5.times é INTEIRO, PONTO, ... */
@@ -222,6 +239,46 @@ ESPACO      [ \t]
 
   /* ---- Issue 5: Tipos e valores ----
    * tokens: VERDADEIRO, FALSO, NIL, SIMBOLO, PONTO */
+
+<INITIAL,INTERP>"true"  { DEVOLVE(VERDADEIRO); }
+<INITIAL,INTERP>"false" { DEVOLVE(FALSO); }
+<INITIAL,INTERP>"nil"   { DEVOLVE(NIL); }
+
+  /* símbolo: :nome, :@nome, :ligado?, :salvar!  (o texto vai sem o ":") */
+<INITIAL,INTERP>":"@?[A-Za-z_]{IDENT_CHAR}*[?!]? {
+                 yylval.str = strdup(yytext + 1);
+                 DEVOLVE(SIMBOLO);
+               }
+
+  /* o PONTO entra no estado METODO: o nome depois do ponto é sempre
+   * IDENTIFICADOR, mesmo se for palavra reservada (valor.class, Fiber.yield).
+   * METODO é exclusivo (%x): só valem lá as regras marcadas com <METODO>,
+   * então nenhuma palavra reservada (puts, p...) é reconhecida depois do ponto. */
+<INITIAL,INTERP>"."     { yy_push_state(METODO); DEVOLVE(PONTO); }
+
+<METODO>[ \t\r\n]+      { /* espaço ou quebra de linha depois do ponto */ }
+
+  /* -5.class é (-5).class no Ruby: colado no número e antes de um método, o
+   * menos faz parte do literal. Só quando é unário: depois de um valor (x-5.class)
+   * continua sendo subtração. Sem o ponto nada muda: -2 ** 2 continua -4. */
+<INITIAL,INTERP>"-"({DECIMAL}|{INTEIRO})/"."[A-Za-z_] {
+                 if (termina_valor(ultimo)) {
+                     yyless(1);          /* devolve o número para ser lido depois */
+                     DEVOLVE(MENOS);
+                 }
+                 int decimal = strchr(yytext, '.') != NULL;
+                 char *n = texto_numero(yytext + 1, decimal);
+                 if (!n) {
+                     fprintf(stderr, "erro léxico na linha %d: número octal inválido '%s'\n",
+                             yylineno, yytext);
+                     yylval.str = strdup(yytext);
+                     DEVOLVE(ERRO_LEXICO);
+                 }
+                 yylval.str = malloc(strlen(n) + 2);
+                 sprintf(yylval.str, "-%s", n);
+                 free(n);
+                 DEVOLVE(decimal ? NUMERO_DECIMAL : NUMERO_INTEIRO);
+               }
 
   /* ---- Issue 6: Operadores relacionais e lógicos ----
    * tokens: IGUAL_IGUAL, DIFERENTE, MAIOR, MENOR, MAIOR_IGUAL,
@@ -272,17 +329,22 @@ ESPACO      [ \t]
    * IDENTIFICADOR: começa com minúscula ou _ (nomes de variáveis e métodos).
    * CONSTANTE:     começa com maiúscula (PI, Pessoa, StandardError).
    * empty? e block_given? são IDENTIFICADOR: o ? faz parte do nome. São regras
-   * próprias (e não um ? genérico) para não atrapalhar o ternário da issue 7. */
+   * próprias (e não um ? genérico) para não atrapalhar o ternário da issue 7.
+   * Depois de um ponto (estado METODO) não há ternário possível, então ali
+   * qualquer nome pode terminar em ? ou ! (lista.include?(x), lista.sort!). */
 
-<INITIAL,INTERP,METODO>"empty?"        { yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
-<INITIAL,INTERP,METODO>"block_given?"  { yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+<METODO>{MINUSCULA}{IDENT_CHAR}*[?!]   { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+<INITIAL,INTERP,METODO>"empty?"        { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+<INITIAL,INTERP,METODO>"block_given?"  { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
 
 <INITIAL,INTERP,METODO>{MINUSCULA}{IDENT_CHAR}* {
+                 SAI_METODO();
                  yylval.str = strdup(yytext);
                  DEVOLVE(IDENTIFICADOR);
                }
 
 <INITIAL,INTERP,METODO>{MAIUSCULA}{IDENT_CHAR}* {
+                 SAI_METODO();
                  yylval.str = strdup(yytext);
                  DEVOLVE(CONSTANTE);
                }
