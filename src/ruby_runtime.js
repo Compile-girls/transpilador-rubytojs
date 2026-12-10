@@ -242,11 +242,7 @@ function rbDefinirIndice(o, i, v) {
   o[k] = v;
   return v;
 }
-function rbPrimeiro(c, n) { // first e first(n); em hash o primeiro par [chave, valor]
-  if (c instanceof RbHash) c = c.entries();
-  if (n !== undefined) return c instanceof RbRange ? c.toArray().slice(0, n) : c.slice(0, n);
-  return c instanceof RbRange ? c.inicio : (c[0] === undefined ? null : c[0]);
-}
+function rbPrimeiro(c) { return c instanceof RbRange ? c.inicio : (c[0] === undefined ? null : c[0]); }
 function rbTamanho(c) {
   if (c instanceof RbHash) return c.size;
   if (c instanceof RbRange) return c.toArray().length;
