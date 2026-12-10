@@ -193,7 +193,10 @@ function rbIgual(a, b) {
 // rbCasa(padrao, valor): o === do Ruby usado por "when".
 // Range -> cobre; classe -> é instância; RegExp -> casa; resto -> ==.
 function rbCasa(padrao, valor) {
-  if (padrao instanceof RbRange) return _ehNumero(valor) || typeof valor === 'string' ? rbCobre(padrao, valor) : false;
+  if (padrao instanceof RbRange) { // 1..10 não cobre "5" (no JS "5" >= 1 seria true)
+    const mesmoTipo = _ehNumero(padrao.inicio) ? _ehNumero(valor) : typeof valor === 'string';
+    return mesmoTipo && rbCobre(padrao, valor);
+  }
   if (padrao instanceof RbClasse) return rbClasse(valor) === padrao;
   if (typeof padrao === 'function' && /^class\s/.test(Function.prototype.toString.call(padrao))) return valor instanceof padrao;
   if (padrao instanceof RegExp) return typeof valor === 'string' && padrao.test(valor);
