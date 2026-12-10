@@ -22,6 +22,7 @@ extern FILE *yyin;
 void yyerror(const char *mensagem);
 
 static FILE *saida = NULL;   /* arquivo .js de saída (aberto em main) */
+static int usa_temporario = 0;   /* o programa tem && ou || (issue 6) */
 
 
 /* ==================== 1. FUNÇÕES EM C ==================== */
@@ -72,7 +73,9 @@ void emitir_programa(const char *corpo) {
     char *indentado = indentar(corpo);
     fprintf(saida, "'use strict';\n");
     fprintf(saida, "Object.assign(globalThis, require('../src/ruby_runtime.js'));\n\n");
-    fprintf(saida, "(async () => {\n%s})();\n", indentado);
+    fprintf(saida, "(async () => {\n%s%s})();\n",
+            usa_temporario ? "  let rb$t;   // valor da esquerda em && e ||\n" : "",
+            indentado);
     free(indentado);
 }
 
@@ -342,10 +345,32 @@ char *gerar_simbolo(const char *nome) {
     return formatar("rbSimbolo('%s')", nome);
 }
 
-/* Issue 6 */
-char *gerar_comparacao(void) { return NULL; }
-char *gerar_logico(void) { return NULL; }
-char *gerar_negacao(void) { return NULL; }
+/* ---- Issue 6: operadores relacionais e lógicos ----
+ * == e != usam rbIgual (1 == 1.0 é true; vetores e hashes comparam o conteúdo).
+ * <, >, <= e >= são os do JS (o RbFloat entra como número, pelo valueOf). */
+char *gerar_comparacao(const char *op, const char *esq, const char *dir) {
+    if (strcmp(op, "==") == 0) return formatar("rbIgual(%s, %s)", esq, dir);
+    if (strcmp(op, "!=") == 0) return formatar("(!rbIgual(%s, %s))", esq, dir);
+    return formatar("(%s %s %s)", esq, op, dir);
+}
+
+/* && e || devolvem um dos operandos (não true/false) e só avaliam o da direita
+ * se precisar. O || do JS não serve: lá 0 e "" são falsos. rb$t guarda o valor
+ * da esquerda para não avaliar duas vezes; com o $ ele não bate com nenhuma
+ * variável do Ruby.
+ *   a || b  ->  (rbVerdadeiro(rb$t = a) ? rb$t : b)
+ *   a && b  ->  (rbVerdadeiro(rb$t = a) ? b : rb$t) */
+char *gerar_logico(const char *op, const char *esq, const char *dir) {
+    usa_temporario = 1;
+    if (strcmp(op, "||") == 0)
+        return formatar("(rbVerdadeiro(rb$t = %s) ? rb$t : %s)", esq, dir);
+    return formatar("(rbVerdadeiro(rb$t = %s) ? %s : rb$t)", esq, dir);
+}
+
+/* !x -> (!rbVerdadeiro(x)): só nil e false são falsos */
+char *gerar_negacao(const char *operando) {
+    return formatar("(!rbVerdadeiro(%s))", operando);
+}
 
 /* Issue 7 */
 char *gerar_if(void) { return NULL; }
@@ -521,13 +546,9 @@ char *gerar_var_classe(void) { return NULL; }
 /* Issue 23: Referências e escopos */
 %token <str> VAR_GLOBAL VAR_CLASSE
 
-/* Precedência (do mais fraco ao mais forte). A issue 6 acrescenta, ANTES de
- * MAIS e MENOS, as linhas dos operadores lógicos e relacionais:
- *   %left  OU_LOGICO
- *   %left  E_LOGICO
- *   %right NAO_LOGICO
- *   %nonassoc IGUAL_IGUAL DIFERENTE MAIOR MENOR MAIOR_IGUAL MENOR_IGUAL
- */
+/* Precedência (do mais fraco ao mais forte), igual à do Ruby: os lógicos são os
+ * mais fracos, == e != vêm abaixo de < > <= >= e o ! é o mais forte de todos
+ * (!a == b é (!a) == b). */
 
 /* Conflito de `puts (1 + 2) * 3`: depois de `puts ( expressao` e com ) na
  * frente, o ) tanto fecha a chamada puts(...) quanto o agrupamento (...).
@@ -536,11 +557,16 @@ char *gerar_var_classe(void) { return NULL; }
 %precedence ARGUMENTO_UNICO   /* só para %prec (não vem do léxico) */
 %precedence FECHA_PAR
 
+%left  OU_LOGICO
+%left  E_LOGICO
+%nonassoc IGUAL_IGUAL DIFERENTE
+%left  MAIOR MENOR MAIOR_IGUAL MENOR_IGUAL
 %left  MAIS MENOS
 %left  VEZES DIVIDIDO RESTO
 %precedence UMENOS  /* só para %prec do menos unário (não vem do léxico):
                         abaixo de ** e acima de * / %, como no Ruby: -2 ** 2 = -4 */
 %right ELEVADO
+%right NAO_LOGICO
 
 %start programa
 
@@ -549,6 +575,7 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> expressao primario
 %type <str> atribuicao alvo
 %type <str> literal chamada_encadeada
+%type <str> expressao_relacional expressao_logica
 
 
 %%
@@ -639,6 +666,8 @@ expressao : expressao MAIS expressao
               { $$ = gerar_binario("**", $1, $3); free($1); free($3); }
           | MENOS expressao %prec UMENOS
               { $$ = gerar_unario($2); free($2); }
+          | expressao_relacional   /* issue 6 */
+          | expressao_logica       /* issue 6 */
           | primario
           ;
 
@@ -690,6 +719,30 @@ literal : VERDADEIRO
 
 /* ---- Issue 6: Operadores relacionais e lógicos ----
  * regras: expressao_logica, expressao_relacional */
+
+expressao_relacional
+    : expressao IGUAL_IGUAL expressao
+        { $$ = gerar_comparacao("==", $1, $3); free($1); free($3); }
+    | expressao DIFERENTE expressao
+        { $$ = gerar_comparacao("!=", $1, $3); free($1); free($3); }
+    | expressao MAIOR expressao
+        { $$ = gerar_comparacao(">", $1, $3); free($1); free($3); }
+    | expressao MENOR expressao
+        { $$ = gerar_comparacao("<", $1, $3); free($1); free($3); }
+    | expressao MAIOR_IGUAL expressao
+        { $$ = gerar_comparacao(">=", $1, $3); free($1); free($3); }
+    | expressao MENOR_IGUAL expressao
+        { $$ = gerar_comparacao("<=", $1, $3); free($1); free($3); }
+    ;
+
+expressao_logica
+    : expressao E_LOGICO expressao
+        { $$ = gerar_logico("&&", $1, $3); free($1); free($3); }
+    | expressao OU_LOGICO expressao
+        { $$ = gerar_logico("||", $1, $3); free($1); free($3); }
+    | NAO_LOGICO expressao
+        { $$ = gerar_negacao($2); free($2); }
+    ;
 
 /* ---- Issue 7: Condicionais ----
  * regras: condicional, senao, casos, ternario, modificador */
