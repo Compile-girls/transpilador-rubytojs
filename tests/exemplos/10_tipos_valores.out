@@ -1,0 +1,57 @@
+true
+false
+
+true
+false
+nil
+true  false
+true
+false
+nil
+processador
+:processador
+:@processador
+:memoria_ram
+:ligado?
+:salvar!
+estado: ativo
+Integer
+Float
+Float
+String
+TrueClass
+FalseClass
+NilClass
+Symbol
+Integer
+Class
+Float
+Integer
+Integer
+150
+200.0
+"texto"
+nil
+true
+:a
+"a\tb\n"
+"\#{x} \#$y \#@z # só"
+Integer
+Integer
+Float
+-5
+"-1500.0"
+"-8"
+Integer -5.0
+5
+5
+7
+-15
+4
+-4
+15000
+Integer
+15000 é Integer
+inspect: :a nil
+vazio: [] true false
+Integer

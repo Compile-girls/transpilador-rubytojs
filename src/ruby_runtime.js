@@ -148,7 +148,7 @@ function rbSimbolo(nome) { // internado: :a === :a
 }
 function rbInspect(v) {
   if (v === null || v === undefined) return 'nil';
-  if (typeof v === 'string') return JSON.stringify(v);
+  if (typeof v === 'string') return JSON.stringify(v).replace(/#(?=[{$@])/g, '\\#'); // como o Ruby: "\#{x}"
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
   if (v instanceof RbFloat) return v.toString();
   if (v instanceof RbSimbolo) return ':' + v.nome;
@@ -170,6 +170,7 @@ function rbClasse(v) {
   if (Array.isArray(v)) return rbClasseNomeada('Array');
   if (v instanceof RbHash) return rbClasseNomeada('Hash');
   if (v instanceof RbRange) return rbClasseNomeada('Range');
+  if (v instanceof RbClasse) return rbClasseNomeada('Class'); // 1.class.class
   if (typeof v === 'function') return rbClasseNomeada('Proc');
   return v.constructor;
 }
