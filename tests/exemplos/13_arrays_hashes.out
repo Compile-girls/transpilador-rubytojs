@@ -1,0 +1,43 @@
+["ana", "bia", "carla"]
+ana
+["ana", "bia"]
+3
+3
+ana, bia, carla
+ana
+carla
+nil
+tem 3 nomes
+["ana", "bia", "carla", "dani", "eva", "fabi"]
+["ANA", "bia", "carla", "dani", "eva", "fabi"]
+true
+false
+["ANA", "carla"]
+[1, 2]
+[1, 2, 3]
+[]
+[[1, 2], [3, 4]]
+3
+["a", "b", "c"]
+["x", "y"]
+x
+y
+{:nome=>"Ana", :idade=>30}
+Ana
+3
+true
+{:nome=>"Ana", :cidade=>"Rio"}
+{"arroz"=>5, "feijao"=>8}
+8
+nil
+nome: Ana
+cidade: Rio
+{}
+0
+{"a"=>2, "b"=>1}
+2
+0
+{"pares"=>[2, 4]}
+[{:nome=>"caneta", :preco=>2}, {:nome=>"lapis", :preco=>1}]
+2
+{:produto=>"borracha", :valor=>3}
