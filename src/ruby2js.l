@@ -87,7 +87,7 @@ static int continua_linha(int t) {
         case MAIS: case MENOS: case VEZES: case DIVIDIDO: case RESTO: case ELEVADO:
         case IGUAL_IGUAL: case DIFERENTE: case MAIOR: case MENOR:
         case MAIOR_IGUAL: case MENOR_IGUAL: case E_LOGICO: case OU_LOGICO:
-        case PONTO: case INSERE: case SETA_HASH:
+        case NAO_LOGICO: case PONTO: case INSERE: case SETA_HASH:
             return 1;
         default:
             return 0;
@@ -282,7 +282,30 @@ ESPACO      [ \t]
 
   /* ---- Issue 6: Operadores relacionais e lógicos ----
    * tokens: IGUAL_IGUAL, DIFERENTE, MAIOR, MENOR, MAIOR_IGUAL,
-   *   MENOR_IGUAL, E_LOGICO, OU_LOGICO, NAO_LOGICO */
+   *   MENOR_IGUAL, E_LOGICO, OU_LOGICO, NAO_LOGICO
+   * O Flex escolhe o casamento mais longo: == vence =, != vence !, <= vence <. */
+
+<INITIAL,INTERP>"=="   { DEVOLVE(IGUAL_IGUAL); }
+<INITIAL,INTERP>"!="   { DEVOLVE(DIFERENTE); }
+<INITIAL,INTERP>">="   { DEVOLVE(MAIOR_IGUAL); }
+<INITIAL,INTERP>"<="   { DEVOLVE(MENOR_IGUAL); }
+<INITIAL,INTERP>">"    { DEVOLVE(MAIOR); }
+<INITIAL,INTERP>"<"    { DEVOLVE(MENOR); }
+<INITIAL,INTERP>"&&"   { DEVOLVE(E_LOGICO); }
+<INITIAL,INTERP>"||"   { DEVOLVE(OU_LOGICO); }
+<INITIAL,INTERP>"!"    { DEVOLVE(NAO_LOGICO); }
+
+  /* em a.size!=0 e :a!=:b o ! é do !=, não do nome. O trecho depois da / só é
+   * espiado, mas conta para o casamento mais longo. */
+<METODO>{MINUSCULA}{IDENT_CHAR}*/"!=" {
+                 SAI_METODO();
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(IDENTIFICADOR);
+               }
+<INITIAL,INTERP>":"@?[A-Za-z_]{IDENT_CHAR}*/"!=" {
+                 yylval.str = strdup(yytext + 1);
+                 DEVOLVE(SIMBOLO);
+               }
 
   /* ---- Issue 7: Condicionais ----
    * tokens: IF, ELSIF, ELSE, UNLESS, CASE, WHEN, THEN, END, INTERROGACAO,
