@@ -762,9 +762,41 @@ static void declarar_parametros_bloco(const char *lista) {
     free(copia);
 }
 char *gerar_bloco(const char *parametros, Trecho *corpo) {
-    char *texto = como_comandos(corpo), *ind = indentar(texto);
-    char *r = formatar("function(%s) {\n%s}", parametros ? parametros : "", ind);
-    free(texto); free(ind); liberar_trecho(corpo); return r;
+    char *texto;
+
+    /*
+     * No Ruby, a última expressão de um bloco é seu valor de retorno.
+     * Mantemos comandos de controle e estruturas de repetição como comandos.
+     */
+    if (corpo->valor &&
+        *corpo->valor &&
+        strncmp(corpo->valor, "throw rbBreak;", 14) != 0 &&
+        strncmp(corpo->valor, "throw rbRedo;", 13) != 0 &&
+        strcmp(corpo->valor, "return;") != 0 &&
+        strncmp(corpo->valor, "rbLoop", 6) != 0) {
+
+        texto = formatar(
+            "%sreturn %s;\n",
+            corpo->antes,
+            corpo->valor
+        );
+    } else {
+        texto = como_comandos(corpo);
+    }
+
+    char *ind = indentar(texto);
+
+    char *r = formatar(
+        "function(%s) {\n%s}",
+        parametros ? parametros : "",
+        ind
+    );
+
+    free(texto);
+    free(ind);
+    liberar_trecho(corpo);
+
+    return r;
 }
 
 /* ---- Issue 9: arrays e hashes ----
@@ -842,14 +874,38 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
     if (args) return formatar("rbChamar(%s, '%s', %s)", alvo, nome, args);
     return formatar("rbChamar(%s, '%s')", alvo, nome);
 }
+/* Chamada de função sem objeto: format(...), sprintf(...), etc. */
+char *gerar_chamada_funcao(const char *nome, const char *args) {
+    if (strcmp(nome, "format") == 0 || strcmp(nome, "sprintf") == 0)
+        return formatar("rbFormat(%s)", args ? args : "");
+
+    return formatar("%s(%s)", nome, args ? args : "");
+}
 
 /* alvo.nome do ... end  e  alvo.nome { ... }   (bloco já gerado como function)
  * each vira rbCada; Hash.new { |h, k| ... } vira rbHashComPadrao (issue 9) */
-char *gerar_chamada_bloco(const char *alvo, const char *nome, const char *bloco) {
-    if (strcmp(nome, "each") == 0) return formatar("rbCada(%s, %s)", alvo, bloco);
+char *gerar_chamada_bloco(
+    const char *alvo,
+    const char *nome,
+    const char *args,
+    const char *bloco
+) {
+    if (strcmp(nome, "each") == 0)
+        return formatar("rbCada(%s, %s)", alvo, bloco);
+
     if (strcmp(alvo, "Hash") == 0 && strcmp(nome, "new") == 0)
         return formatar("rbHashComPadrao(%s)", bloco);
-    return formatar("rbChamar(%s, '%s', %s)", alvo, nome, bloco);
+
+    if (args)
+        return formatar(
+            "rbChamar(%s, '%s', %s, %s)",
+            alvo, nome, args, bloco
+        );
+
+    return formatar(
+        "rbChamar(%s, '%s', %s)",
+        alvo, nome, bloco
+    );
 }
 
 /* Issue 11 */
@@ -1022,7 +1078,7 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> vetor hash pares par indexacao
 %type <str> expressao primario
 %type <str> atribuicao alvo
-%type <str> literal chamada_encadeada
+%type <str> literal chamada_encadeada chamada_funcao
 %type <str> expressao_relacional expressao_logica
 %type <str> valor lista_when ternario intervalo parametros_bloco bloco repeticao
 %type <trecho> instrucao modificador condicional senao senao_final
@@ -1147,6 +1203,8 @@ expressao : expressao MAIS expressao
           | ternario               /* issue 7 */
           | intervalo              /* issue 10 */
           | primario
+          | chamada_funcao
+          | chamada_encadeada
           ;
 
 /* string entra aqui para valer como operando: '%.2f' % saldo */
@@ -1165,7 +1223,6 @@ primario  : NUMERO_INTEIRO
           | vetor              /* issue 9 */
           | hash               /* issue 9 */
           | indexacao          /* issue 9 */
-          | chamada_encadeada  /* issue 5 */
           | ABRE_PAR condicional FECHA_PAR   /* issue 7 */
               { char *v = valor_de($2); $$ = gerar_agrupamento(v); free(v); }
           ;
@@ -1452,17 +1509,68 @@ intervalo : expressao PONTO_PONTO expressao
           ;
 
 /* (adiantado pela issue 5) obj.metodo, obj.metodo(), obj.metodo(a, b) */
-chamada_encadeada : primario PONTO IDENTIFICADOR bloco
-                      { $$ = gerar_chamada_bloco($1, $3, $4); free($1); free($3); free($4); }
-                  | primario PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR bloco
-                      { $$ = gerar_chamada_bloco($1, $3, $6); free($1); free($3); free($6); }
-                  | primario PONTO IDENTIFICADOR
-                      { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }
-                  | primario PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR
-                      { $$ = gerar_chamada_metodo($1, $3, NULL); free($1); free($3); }
-                  | primario PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR
-                      { $$ = gerar_chamada_metodo($1, $3, $5); free($1); free($3); free($5); }
-                  ;
+/* Chamadas sem receptor: format(...), sprintf(...), funcao(...) */
+chamada_funcao
+    : IDENTIFICADOR ABRE_PAR FECHA_PAR
+        { $$ = gerar_chamada_funcao($1, NULL);
+          free($1); }
+
+    | IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR
+        { $$ = gerar_chamada_funcao($1, $3);
+          free($1); free($3); }
+    ;
+
+chamada_encadeada
+    : primario PONTO IDENTIFICADOR bloco
+        { $$ = gerar_chamada_bloco($1, $3, NULL, $4);
+          free($1); free($3); free($4); }
+
+    | primario PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR bloco
+        { $$ = gerar_chamada_bloco($1, $3, NULL, $6);
+          free($1); free($3); free($6); }
+
+    | primario PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR bloco
+        { $$ = gerar_chamada_bloco($1, $3, $5, $7);
+          free($1); free($3); free($5); free($7); }
+
+    | primario PONTO IDENTIFICADOR
+        { $$ = gerar_chamada_metodo($1, $3, NULL);
+          free($1); free($3); }
+
+    | primario PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR
+        { $$ = gerar_chamada_metodo($1, $3, NULL);
+          free($1); free($3); }
+
+    | primario PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR
+        { $$ = gerar_chamada_metodo($1, $3, $5);
+          free($1); free($3); free($5); }
+
+    /* Encadeamento: resultado de uma chamada pode receber outro método. */
+| chamada_encadeada PONTO IDENTIFICADOR bloco
+        { $$ = gerar_chamada_bloco($1, $3, NULL, $4);
+          free($1); free($3); free($4); }
+
+    | chamada_encadeada PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR bloco
+        { $$ = gerar_chamada_bloco($1, $3, NULL, $6);
+          free($1); free($3); free($6); }
+
+    | chamada_encadeada PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR bloco
+        { $$ = gerar_chamada_bloco($1, $3, $5, $7);
+          free($1); free($3); free($5); free($7); }
+
+    | chamada_encadeada PONTO IDENTIFICADOR
+        { $$ = gerar_chamada_metodo($1, $3, NULL);
+          free($1); free($3); }
+
+    | chamada_encadeada PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR
+        { $$ = gerar_chamada_metodo($1, $3, NULL);
+          free($1); free($3); }
+
+    | chamada_encadeada PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR
+        { $$ = gerar_chamada_metodo($1, $3, $5);
+          free($1); free($3); free($5); }
+    ;
+
 
 /* ---- Issue 11: Métodos e parâmetros ----
  * regras: definicao_metodo, parametros, parametro, retorno,
