@@ -469,6 +469,50 @@ Object.assign(rbMetodos, {
   downcase: rbDowncase, upcase: rbUpcase, tr: rbTr,
 });
 
+// Argumentos nomeados. f(1, moeda: "USD") chega à função como o último argumento,
+// um RbHash. Um def com argumentos nomeados recebe tudo em rb$args e usa estas
+// funções para separar o hash e ler cada nome.
+function rbSepararKw(args, obrigatorios) {
+  const ultimo = args[args.length - 1];
+  if (args.length > obrigatorios && ultimo instanceof RbHash) { args.pop(); return ultimo; }
+  return null;
+}
+function rbKw(kw, nome, padrao) { // nome: valor_padrao
+  const chave = rbSimbolo(nome);
+  return kw && kw.has(chave) ? kw.get(chave) : padrao();
+}
+function rbKwObrigatorio(kw, nome) { // nome: (sem valor padrão)
+  const chave = rbSimbolo(nome);
+  if (kw && kw.has(chave)) return kw.get(chave);
+  throw new ArgumentError('missing keyword: :' + nome);
+}
+function _naoListado(kw, nomes) {
+  return kw.keys().filter((k) => !(k instanceof RbSimbolo && nomes.includes(k.nome)));
+}
+function rbKwResto(kw, nomes) { // **opcoes: os nomeados que sobraram
+  const h = new RbHash();
+  if (kw) for (const k of _naoListado(kw, nomes)) h.set(k, kw.get(k));
+  return h;
+}
+function rbKwVerificar(kw, nomes) { // sem **opcoes, nome desconhecido é erro
+  if (!kw) return;
+  const extras = _naoListado(kw, nomes);
+  if (extras.length) {
+    throw new ArgumentError('unknown keyword' + (extras.length > 1 ? 's' : '') + ': ' + extras.map(rbInspect).join(', '));
+  }
+}
+
+// return dentro de um bloco (each, map...) sai do método, e não só do bloco:
+// vira throw new RbRetorno(valor) e o método captura.
+class RbRetorno { constructor(valor) { this.valor = valor; } }
+
+// raise Classe, "mensagem" / raise "mensagem" / raise objeto_de_erro
+function rbRaise(classe, mensagem) {
+  if (typeof classe === 'string') throw new RuntimeError(classe);
+  if (typeof classe === 'function') throw new classe(mensagem);
+  throw classe;
+}
+
 // ---- Issue 12: Blocos, lambdas e procs ----
 // rbChamar(obj, 'nome', ...args): usado por gerar_chamada_metodo quando o
 // nome não é conhecido em tempo de geração. Objeto de classe do usuário com
@@ -655,6 +699,7 @@ module.exports = {
   rbSomar, rbShift, rbFormat, rbMax,
   // issue 11
   rbGets, rbChomp, rbStrip, rbSplit, rbParaI, rbParaF, rbDowncase, rbUpcase, rbTr,
+  rbSepararKw, rbKw, rbKwObrigatorio, rbKwResto, rbKwVerificar, RbRetorno, rbRaise,
   // issue 12
   rbChamar, rbBlocoSimbolo, rbMetodo, rbHashComPadrao,
   // issue 14

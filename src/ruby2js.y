@@ -398,6 +398,7 @@ typedef struct Trecho {
     char *comando;   /* o (último) comando, terminado em ";\n" ou "}\n" */
     char *valor;     /* o mesmo (último) comando como expressão */
     int   eh_if;     /* é uma cadeia if/else? então no else sai "else if" */
+    char *retorno;   /* (issue 11) o comando com "return" na última instrução; NULL = derivar do valor */
 } Trecho;
 
 /* "let" de variáveis criadas dentro de if/case: saem antes do comando */
@@ -421,7 +422,7 @@ static Trecho *novo_trecho(char *comando, char *valor) {
 
 static void liberar_trecho(Trecho *t) {
     if (!t) return;
-    free(t->antes); free(t->comando); free(t->valor); free(t);
+    free(t->antes); free(t->comando); free(t->valor); free(t->retorno); free(t);
 }
 
 Trecho *trecho_vazio(void) {
@@ -435,6 +436,12 @@ Trecho *trecho_expressao(char *expr) {
 /* atribuição: como valor vai entre parênteses */
 Trecho *trecho_atribuicao(char *atribuicao) {
     Trecho *t = novo_trecho(formatar("%s;\n", atribuicao), formatar("(%s)", atribuicao));
+    /* (issue 11) "let x = v" não vale como expressão: devolve-se x depois de declarar */
+    size_t prefixo = strncmp(atribuicao, "let ", 4) == 0 ? 4 : strncmp(atribuicao, "const ", 6) == 0 ? 6 : 0;
+    if (prefixo) {
+        const char *igual = strstr(atribuicao, " = ");
+        t->retorno = formatar("%s;\nreturn %.*s;\n", atribuicao, (int)(igual - atribuicao - prefixo), atribuicao + prefixo);
+    }
     free(atribuicao);
     return t;
 }
@@ -464,7 +471,37 @@ static char *como_valor(const Trecho *t) {
     free(corpo); free(indentado);
     return r;
 }
+/* ---- Issue 11: retorno implícito ----
+ * No Ruby o valor da última expressão de um método ou bloco é o valor devolvido.
+ * Aqui a última instrução vira "return ...". Se ela é um if/else, o return vai
+ * para o fim de cada ramo (por isso o Trecho guarda o campo "retorno"). */
 
+/* o texto já é um comando que desvia o fluxo (return, break, next...)? */
+static int eh_fluxo(const char *v) {
+    return strncmp(v, "return", 6) == 0 || strncmp(v, "throw ", 6) == 0 ||
+           strncmp(v, "break", 5) == 0 || strncmp(v, "continue", 8) == 0 ||
+           strncmp(v, "/* redo */", 10) == 0;
+}
+
+/* os comandos do trecho, com return na última instrução (devolve texto novo) */
+char *aplicar_retorno_implicito(const Trecho *t) {
+    if (t->retorno) return juntar(t->antes, t->retorno);
+    if (eh_fluxo(t->valor)) return como_comandos(t);
+    if (strncmp(t->valor, "rbLoop", 6) == 0) {   /* while/for: o valor do laço é nil */
+        char *c = como_comandos(t), *r = juntar(c, "return null;\n");
+        free(c);
+        return r;
+    }
+    return formatar("%sreturn %s;\n", t->antes, t->valor);
+}
+
+/* { ... } com o retorno implícito dentro (ramo de um if) */
+static char *bloco_retorno(const Trecho *t) {
+    char *texto = aplicar_retorno_implicito(t), *indentado = indentar(texto);
+    char *r = formatar("{\n%s}", indentado);
+    free(texto); free(indentado);
+    return r;
+}
 /* if/case usado dentro de uma expressão */
 char *valor_de(Trecho *t) {
     char *r = como_valor(t);
@@ -496,6 +533,18 @@ static Trecho *montar_if(const char *cond, Trecho *entao, Trecho *senao) {
     char *b = senao ? como_valor(senao) : strdup("null");
     Trecho *t = novo_trecho(comando, formatar("(%s ? %s : %s)", cond, a, b));
     t->eh_if = 1;
+    /* (issue 11) a mesma instrução com return no fim de cada ramo */
+    char *rsim = bloco_retorno(entao);
+    if (!senao) {
+        t->retorno = formatar("if (%s) %s\nreturn null;\n", cond, rsim);
+    } else if (senao->eh_if) {
+        t->retorno = formatar("if (%s) %s else %s", cond, rsim, senao->retorno);
+    } else {
+        char *rnao = bloco_retorno(senao);
+        t->retorno = formatar("if (%s) %s else %s\n", cond, rsim, rnao);
+        free(rnao);
+    }
+    free(rsim);
     free(sim); free(a); free(b);
     liberar_trecho(entao); liberar_trecho(senao);
     return t;
@@ -532,6 +581,11 @@ Trecho *gerar_case(const char *sujeito, Trecho *cadeia) {
     Trecho *t = novo_trecho(formatar("{\n%s}\n", indentado),
                             formatar("((rb$caso) => %s)(%s)", cadeia->valor, sujeito));
     free(corpo); free(indentado);
+    /* (issue 11) o mesmo case com return nos ramos */
+    char *rcorpo = formatar("const rb$caso = %s;\n%s", sujeito, cadeia->retorno);
+    char *rind = indentar(rcorpo);
+    t->retorno = formatar("{\n%s}\n", rind);
+    free(rcorpo); free(rind);
     liberar_trecho(cadeia);
     return t;
 }
@@ -582,7 +636,8 @@ char *fechar_instrucao(Trecho *t) {
 
 enum {
     CONTEXTO_LACO,
-    CONTEXTO_BLOCO
+    CONTEXTO_BLOCO,
+    CONTEXTO_METODO   /* (issue 11) def: o return dentro de um bloco precisa saber até onde sobe */
 };
 
 typedef struct {
@@ -761,30 +816,13 @@ static void declarar_parametros_bloco(const char *lista) {
     }
     free(copia);
 }
-char *gerar_bloco(const char *parametros, Trecho *corpo) {
-    char *texto;
-
-    /*
-     * No Ruby, a última expressão de um bloco é seu valor de retorno.
-     * Mantemos comandos de controle e estruturas de repetição como comandos.
-     */
-    if (corpo->valor &&
-        *corpo->valor &&
-        strncmp(corpo->valor, "throw rbBreak;", 14) != 0 &&
-        strncmp(corpo->valor, "throw rbRedo;", 13) != 0 &&
-        strcmp(corpo->valor, "return;") != 0 &&
-        strncmp(corpo->valor, "rbLoop", 6) != 0) {
-
-        texto = formatar(
-            "%sreturn %s;\n",
-            corpo->antes,
-            corpo->valor
-        );
-    } else {
-        texto = como_comandos(corpo);
-    }
-
-    char *ind = indentar(texto);
+/* (issue 11) "locais" são os let das variáveis criadas dentro de if/while do
+ * corpo: ficam no começo da função, e não fora do bloco */
+char *gerar_bloco(const char *parametros, Trecho *corpo, const char *locais) {
+    /* No Ruby, a última expressão de um bloco é seu valor de retorno. */
+    char *texto = aplicar_retorno_implicito(corpo);
+    char *todo = juntar(locais, texto);
+    char *ind = indentar(todo);
 
     char *r = formatar(
         "function(%s) {\n%s}",
@@ -793,6 +831,7 @@ char *gerar_bloco(const char *parametros, Trecho *corpo) {
     );
 
     free(texto);
+    free(todo);
     free(ind);
     liberar_trecho(corpo);
 
@@ -874,13 +913,8 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
     if (args) return formatar("rbChamar(%s, '%s', %s)", alvo, nome, args);
     return formatar("rbChamar(%s, '%s')", alvo, nome);
 }
-/* Chamada de função sem objeto: format(...), sprintf(...), etc. */
-char *gerar_chamada_funcao(const char *nome, const char *args) {
-    if (strcmp(nome, "format") == 0 || strcmp(nome, "sprintf") == 0)
-        return formatar("rbFormat(%s)", args ? args : "");
-
-    return formatar("%s(%s)", nome, args ? args : "");
-}
+/* Chamada de função sem objeto: format(...), foo(1, 2)... (definida na issue 11) */
+char *gerar_chamada_funcao(const char *nome, const char *args);
 
 /* alvo.nome do ... end  e  alvo.nome { ... }   (bloco já gerado como function)
  * each vira rbCada; Hash.new { |h, k| ... } vira rbHashComPadrao (issue 9) */
@@ -908,12 +942,271 @@ char *gerar_chamada_bloco(
     );
 }
 
-/* Issue 11 */
-char *gerar_metodo(void) { return NULL; }
-char *gerar_parametro(void) { return NULL; }
-char *gerar_chamada(void) { return NULL; }
-char *gerar_retorno(void) { return NULL; }
-char *aplicar_retorno_implicito(void) { return NULL; }
+/* ---- Issue 11: métodos e parâmetros ---- */
+
+/* O que o def vira no JS:
+ *   def soma(a, b = 2, *resto)        ->  function soma(a, b = 2, ...resto) { ... }
+ *   def preco(valor, moeda: "R$")     ->  function preco(...rb$args) { ... }
+ * Com argumentos nomeados a função recebe tudo em rb$args: o hash do final
+ * (preco(10, moeda: "USD")) é separado dos posicionais e cada nome vira uma
+ * variável (let moeda = rbKw(...)). */
+
+/* tipos de parâmetro (primeiro argumento de gerar_parametro) */
+enum { PARAM_POS, PARAM_PADRAO, PARAM_SPLAT, PARAM_KW, PARAM_KW_PADRAO, PARAM_KWSPLAT };
+
+typedef struct {
+    char  *nome;                 /* nome do método no Ruby */
+    char **pos;   int n_pos;     /* posicionais, já em JS: "a", "b = 2", "...resto" */
+    char **kw;    int n_kw;      /* nomes (Ruby) dos argumentos nomeados */
+    char **kw_js;                /* o mesmo nome, em JS */
+    char **kw_padrao;            /* valor padrão em JS, ou NULL se é obrigatório */
+    char  *kw_resto;             /* nome do **opcoes, ou NULL */
+    int    n_obrigatorios;       /* posicionais sem valor padrão */
+    int    retorno_nao_local;    /* tem return dentro de um bloco (each, map...) */
+    char  *declaracoes_fora;      /* let pendentes que existiam antes do def */
+} Metodo;
+
+#define MAX_METODOS 32
+static Metodo pilha_metodos[MAX_METODOS];
+static int topo_metodos = -1;
+
+/* métodos já definidos com def: o nome sozinho (sem parênteses) é chamada */
+static char **metodos_definidos = NULL;
+static int n_metodos_definidos = 0;
+
+/* nome de método no JS: par? vira par$q e salvar! vira salvar$b */
+static char *nome_chamavel(const char *nome) {
+    size_t n = strlen(nome);
+    if (n > 0 && (nome[n - 1] == '?' || nome[n - 1] == '!')) {
+        char *base = strdup(nome);
+        base[n - 1] = '\0';
+        char *js = nome_js(base);
+        char *r = formatar("%s$%c", js, nome[n - 1] == '?' ? 'q' : 'b');
+        free(base); free(js);
+        return r;
+    }
+    return nome_js(nome);
+}
+
+/* if/while dentro de um def ou bloco: os let das variáveis criadas lá dentro
+ * ficam no começo daquela função e não vão para fora dela */
+char *separar_declaracoes(void) {
+    char *salvo = declaracoes;
+    declaracoes = NULL;
+    return salvo;
+}
+
+char *restaurar_declaracoes(char *salvo) {
+    char *minhas = declaracoes ? declaracoes : strdup("");
+    declaracoes = salvo;
+    return minhas;
+}
+
+/* chamado logo depois de "def nome": abre o escopo do método */
+void iniciar_metodo(const char *nome) {
+    if (topo_metodos + 1 >= MAX_METODOS) {
+        fprintf(stderr, "erro: def aninhado demais (máximo %d)\n", MAX_METODOS);
+        exit(1);
+    }
+    Metodo *m = &pilha_metodos[++topo_metodos];
+    memset(m, 0, sizeof *m);
+    m->nome = strdup(nome);
+    if (!lista_tem(metodos_definidos, n_metodos_definidos, nome))
+        lista_add(&metodos_definidos, &n_metodos_definidos, nome);
+    abrir_escopo(ESCOPO_METODO);          /* o def não enxerga as variáveis de fora */
+    empilhar_contexto(CONTEXTO_METODO);
+    m->declaracoes_fora = separar_declaracoes();
+}
+
+/* um parâmetro do def (tipo: PARAM_*; padrao só nos tipos com valor padrão) */
+void gerar_parametro(int tipo, const char *nome, const char *padrao) {
+    Metodo *m = &pilha_metodos[topo_metodos];
+    char *js = nome_js(nome), *t;
+    switch (tipo) {
+        case PARAM_POS:
+            lista_add(&m->pos, &m->n_pos, js);
+            m->n_obrigatorios++;
+            break;
+        case PARAM_PADRAO:
+            t = formatar("%s = %s", js, padrao);
+            lista_add(&m->pos, &m->n_pos, t);
+            free(t);
+            break;
+        case PARAM_SPLAT:
+            t = formatar("...%s", js);
+            lista_add(&m->pos, &m->n_pos, t);
+            free(t);
+            break;
+        case PARAM_KW:
+        case PARAM_KW_PADRAO:
+            m->kw = realloc(m->kw, sizeof(char *) * (size_t)(m->n_kw + 1));
+            m->kw_js = realloc(m->kw_js, sizeof(char *) * (size_t)(m->n_kw + 1));
+            m->kw_padrao = realloc(m->kw_padrao, sizeof(char *) * (size_t)(m->n_kw + 1));
+            m->kw[m->n_kw] = strdup(nome);
+            m->kw_js[m->n_kw] = strdup(js);
+            m->kw_padrao[m->n_kw] = tipo == PARAM_KW_PADRAO ? strdup(padrao) : NULL;
+            m->n_kw++;
+            break;
+        case PARAM_KWSPLAT:
+            m->kw_resto = strdup(js);
+            break;
+    }
+    declarar_variavel(nome);              /* o parâmetro existe dentro do método */
+    free(js);
+}
+
+/* "a", "b" -> "'a', 'b'" (lista de nomes de argumentos nomeados, em JS) */
+static char *nomes_kw(const Metodo *m) {
+    char *r = strdup("");
+    for (int i = 0; i < m->n_kw; i++) {
+        char *novo = formatar("%s%s'%s'", r, i > 0 ? ", " : "", m->kw[i]);
+        free(r);
+        r = novo;
+    }
+    return r;
+}
+
+/* a linha de baixo de cada parâmetro nomeado e o "let [a, b] = rb$args" */
+static char *prologo_nomeados(const Metodo *m) {
+    char *r = formatar("const rb$kw = rbSepararKw(rb$args, %d);\n", m->n_obrigatorios);
+    char *lista = nomes_kw(m), *t;
+    if (m->n_pos > 0) {
+        char *pos = strdup("");
+        for (int i = 0; i < m->n_pos; i++) {
+            char *novo = formatar("%s%s%s", pos, i > 0 ? ", " : "", m->pos[i]);
+            free(pos);
+            pos = novo;
+        }
+        t = formatar("%slet [%s] = rb$args;\n", r, pos);
+        free(r); free(pos);
+        r = t;
+    }
+    if (!m->kw_resto) {   /* sem **opcoes, argumento nomeado desconhecido é erro */
+        t = formatar("%srbKwVerificar(rb$kw, [%s]);\n", r, lista);
+        free(r);
+        r = t;
+    }
+    for (int i = 0; i < m->n_kw; i++) {
+        if (m->kw_padrao[i])
+            t = formatar("%slet %s = rbKw(rb$kw, '%s', () => %s);\n", r, m->kw_js[i], m->kw[i], m->kw_padrao[i]);
+        else
+            t = formatar("%slet %s = rbKwObrigatorio(rb$kw, '%s');\n", r, m->kw_js[i], m->kw[i]);
+        free(r);
+        r = t;
+    }
+    if (m->kw_resto) {
+        t = formatar("%slet %s = rbKwResto(rb$kw, [%s]);\n", r, m->kw_resto, lista);
+        free(r);
+        r = t;
+    }
+    free(lista);
+    return r;
+}
+
+/* def nome(parametros) corpo end  ->  function nome(...) { ... }
+ * Fecha o escopo aberto por iniciar_metodo. A última instrução do corpo vira
+ * return (retorno implícito). */
+char *gerar_metodo(Trecho *corpo) {
+    Metodo *m = &pilha_metodos[topo_metodos];
+    char *js = nome_chamavel(m->nome);
+    char *locais = restaurar_declaracoes(m->declaracoes_fora);
+    char *texto = aplicar_retorno_implicito(corpo);
+    liberar_trecho(corpo);
+
+    char *assinatura, *prologo;
+    if (m->n_kw == 0 && !m->kw_resto) {
+        assinatura = strdup("");
+        for (int i = 0; i < m->n_pos; i++) {
+            char *novo = formatar("%s%s%s", assinatura, i > 0 ? ", " : "", m->pos[i]);
+            free(assinatura);
+            assinatura = novo;
+        }
+        prologo = strdup("");
+    } else {
+        assinatura = strdup("...rb$args");
+        prologo = prologo_nomeados(m);
+    }
+
+    char *miolo = juntar(locais, texto);
+    if (m->retorno_nao_local) {     /* return dentro de each/map: sai por exceção */
+        char *ind = indentar(miolo);
+        char *tc = formatar("try {\n%s} catch (rb$e) {\n  if (rb$e instanceof RbRetorno) return rb$e.valor;\n  throw rb$e;\n}\n", ind);
+        free(ind); free(miolo);
+        miolo = tc;
+    }
+    char *todo = juntar(prologo, miolo);
+    char *indentado = indentar(todo);
+    char *r = formatar("function %s(%s) {\n%s}\n", js, assinatura, indentado);
+
+    free(js); free(locais); free(texto); free(assinatura); free(prologo);
+    free(miolo); free(todo); free(indentado);
+    lista_limpar(&m->pos, &m->n_pos);
+    for (int i = 0; i < m->n_kw; i++) { free(m->kw[i]); free(m->kw_js[i]); free(m->kw_padrao[i]); }
+    free(m->kw); free(m->kw_js); free(m->kw_padrao); free(m->kw_resto); free(m->nome);
+    topo_metodos--;
+    fechar_escopo();
+    desempilhar_contexto();
+    return r;
+}
+
+/* o return está dentro de um bloco (each, map...) do método atual? */
+static int dentro_de_bloco_do_metodo(void) {
+    for (int i = topo_contextos; i >= 0; i--) {
+        if (pilha_contextos[i].tipo == CONTEXTO_METODO) return 0;
+        if (pilha_contextos[i].tipo == CONTEXTO_BLOCO) return 1;
+    }
+    return 0;
+}
+
+/* return, return x. Dentro de um bloco (each, map...) o return tem que sair do
+ * método e não só do bloco: vira throw, que o gerar_metodo captura. */
+char *gerar_retorno(const char *expr) {
+    if (dentro_de_bloco_do_metodo() && topo_metodos >= 0) {
+        pilha_metodos[topo_metodos].retorno_nao_local = 1;
+        return formatar("throw new RbRetorno(%s);", expr ? expr : "null");
+    }
+    return formatar("return %s;", expr ? expr : "null");
+}
+
+/* chamada de função sem objeto: nome(args), e também nome args (sem parênteses).
+ * Métodos do usuário têm prioridade sobre os embutidos. */
+char *gerar_chamada_funcao(const char *nome, const char *args) {
+    if (!lista_tem(metodos_definidos, n_metodos_definidos, nome)) {
+        if (strcmp(nome, "format") == 0 || strcmp(nome, "sprintf") == 0)
+            return formatar("rbFormat(%s)", args ? args : "");
+        if (strcmp(nome, "gets") == 0)
+            return strdup("rbGets()");
+        if (strcmp(nome, "raise") == 0)
+            return formatar("rbRaise(%s)", args ? args : "");
+    }
+    char *js = nome_chamavel(nome);
+    char *r = formatar("%s(%s)", js, args ? args : "");
+    free(js);
+    return r;
+}
+
+char *gerar_chamada(const char *nome, const char *args) {
+    return gerar_chamada_funcao(nome, args);
+}
+
+/* um nome sozinho: variável se já foi declarada; senão é chamada de método
+ * sem parênteses e sem argumentos (saudar, gets) */
+char *gerar_uso_identificador(const char *nome) {
+    if (variavel_declarada(nome)) return nome_js(nome);
+    return gerar_chamada_funcao(nome, NULL);
+}
+
+/* instrução que só declara (def): o código já está pronto em "texto" */
+Trecho *trecho_declaracao(char *texto) {
+    Trecho *t = novo_trecho(texto, strdup("null"));
+    t->retorno = formatar("%sreturn null;\n", texto);
+    return t;
+}
+
+/* instrução que desvia o fluxo (return): vale como comando, não como valor */
+Trecho *trecho_fluxo(char *comando) {
+    return novo_trecho(formatar("%s\n", comando), comando);
+}
 
 /* Issue 12 */
 char *gerar_lambda(void) { return NULL; }
@@ -1070,6 +1363,10 @@ char *gerar_var_classe(void) { return NULL; }
                         abaixo de ** e acima de * / %, como no Ruby: -2 ** 2 = -4 */
 %right ELEVADO
 %right NAO_LOGICO
+/* (issue 11) "x - 1", "x [0]" e "x * y" com x variável são conta e índice, e não
+ * chamada sem parênteses com argumento -1, [0] ou *y: o nome sozinho vence */
+%precedence ABRE_COL
+%precedence IDENTIFICADOR_SOZINHO
 
 %start programa
 
@@ -1081,6 +1378,8 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> literal chamada_encadeada chamada_funcao
 %type <str> expressao_relacional expressao_logica
 %type <str> valor lista_when ternario intervalo parametros_bloco bloco repeticao
+%type <str> definicao_metodo cabecalho_metodo parametros parametro chamada_sem_parenteses
+%type <trecho> retorno
 %type <trecho> instrucao modificador condicional senao senao_final
 %type <trecho> casos resto_casos corpo linhas controle
 
@@ -1120,6 +1419,9 @@ instrucao : saida
           | modificador
           | repeticao { $$ = trecho_expressao($1); }
           | controle { $$ = $1; }
+          | definicao_metodo { $$ = trecho_declaracao($1); }   /* issue 11 */
+          | retorno { $$ = $1; }                                /* issue 11 */
+          | chamada_sem_parenteses { $$ = trecho_expressao($1); }   /* issue 11 */
           ;
 
 /* ---- Issue 2: Strings e saída ----
@@ -1150,11 +1452,21 @@ argumentos : expressoes
            | expressoes VIRGULA pares
                { char *h = gerar_hash($3);
                  $$ = formatar("%s, %s", $1, h); free($1); free($3); free(h); }
+           /* issue 11: f(**opcoes) passa o hash como argumentos nomeados */
+           | ELEVADO expressao
+               { $$ = $2; }
+           | expressoes VIRGULA ELEVADO expressao
+               { $$ = formatar("%s, %s", $1, $4); free($1); free($4); }
            ;
 
+/* issue 11: *lista espalha os elementos (f(*numeros), [*a, 1]); no JS é ...lista */
 expressoes : expressao %prec ARGUMENTO_UNICO
+           | VEZES expressao
+               { $$ = formatar("...%s", $2); free($2); }
            | expressoes VIRGULA expressao
                { $$ = formatar("%s, %s", $1, $3); free($1); free($3); }
+           | expressoes VIRGULA VEZES expressao
+               { $$ = formatar("%s, ...%s", $1, $4); free($1); free($4); }
            ;
 
 string   : STRING
@@ -1203,7 +1515,6 @@ expressao : expressao MAIS expressao
           | ternario               /* issue 7 */
           | intervalo              /* issue 10 */
           | primario
-          | chamada_funcao
           | chamada_encadeada
           ;
 
@@ -1215,10 +1526,11 @@ primario  : NUMERO_INTEIRO
           | ABRE_PAR expressao FECHA_PAR
               { $$ = gerar_agrupamento($2); free($2); }
           | string
-          | IDENTIFICADOR
-              { $$ = gerar_variavel($1); free($1); }
+          | IDENTIFICADOR %prec IDENTIFICADOR_SOZINHO
+              { $$ = gerar_uso_identificador($1); free($1); }
           | CONSTANTE
               { $$ = gerar_variavel($1); free($1); }
+          | chamada_funcao     /* issue 11: primario, para aceitar format(...).tr(...) */
           | literal            /* issue 5 */
           | vetor              /* issue 9 */
           | hash               /* issue 9 */
@@ -1250,6 +1562,7 @@ atribuicao : alvo IGUAL valor
 valor      : expressao
            | condicional
                { $$ = valor_de($1); }
+           | chamada_sem_parenteses   /* issue 11: x = somar 1, 2 */
            ;
 
 /* o que pode ficar à esquerda do = (as issues 9 e 13 acrescentam x[i] e @x) */
@@ -1400,6 +1713,7 @@ repeticao : WHILE expressao entao
               }
           | FOR IDENTIFICADOR IN expressao entao
               {
+                  declarar_variavel($2);   /* issue 11: sem isso o x do corpo seria chamada x() */
                   abrir_bloco_js();
                   empilhar_contexto(CONTEXTO_LACO);
               }
@@ -1430,10 +1744,13 @@ bloco : DO parametros_bloco
             empilhar_contexto(CONTEXTO_BLOCO);
             abrir_escopo(ESCOPO_BLOCO);
             declarar_parametros_bloco($2);
+            $<str>$ = separar_declaracoes();   /* issue 11 */
         }
         corpo END
         {
-            $$ = gerar_bloco($2, $4);
+            char *locais = restaurar_declaracoes($<str>3);
+            $$ = gerar_bloco($2, $4, locais);
+            free(locais);
             free($2);
             fechar_escopo();
             desempilhar_contexto();
@@ -1443,10 +1760,13 @@ bloco : DO parametros_bloco
             empilhar_contexto(CONTEXTO_BLOCO);
             abrir_escopo(ESCOPO_BLOCO);
             declarar_parametros_bloco($2);
+            $<str>$ = separar_declaracoes();   /* issue 11 */
         }
         corpo FECHA_CHAVE
         {
-            $$ = gerar_bloco($2, $4);
+            char *locais = restaurar_declaracoes($<str>3);
+            $$ = gerar_bloco($2, $4, locais);
+            free(locais);
             free($2);
             fechar_escopo();
             desempilhar_contexto();
@@ -1575,6 +1895,63 @@ chamada_encadeada
 /* ---- Issue 11: Métodos e parâmetros ----
  * regras: definicao_metodo, parametros, parametro, retorno,
  *   chamada_sem_parenteses */
+/* def nome(a, b) ... end. O iniciar_metodo (logo depois do nome) abre o escopo
+ * antes dos parâmetros, que já podem aparecer em valores padrão. A quebra de
+ * linha depois do cabeçalho faz parte da regra (assim "def nome" e "def nome(a)"
+ * não se confundem com uma instrução que começa em "("). */
+definicao_metodo
+    : DEF IDENTIFICADOR
+        { iniciar_metodo($2); }
+      cabecalho_metodo FIMDELINHA corpo END
+        { $$ = gerar_metodo($6); free($2); }
+    ;
+
+cabecalho_metodo
+    : /* vazio */
+        { $$ = NULL; }
+    | ABRE_PAR FECHA_PAR
+        { $$ = NULL; }
+    | ABRE_PAR parametros FECHA_PAR
+        { $$ = NULL; }
+    ;
+
+parametros : parametro
+           | parametros VIRGULA parametro
+           ;
+
+/* a              obrigatório           b = 2        valor padrão
+ * *resto         o resto numa lista    **opcoes     o resto dos nomeados
+ * nome:          nomeado obrigatório   moeda: "R$"  nomeado com valor padrão */
+parametro : IDENTIFICADOR
+              { gerar_parametro(PARAM_POS, $1, NULL); free($1); $$ = NULL; }
+          | IDENTIFICADOR IGUAL expressao
+              { gerar_parametro(PARAM_PADRAO, $1, $3); free($1); free($3); $$ = NULL; }
+          | VEZES IDENTIFICADOR
+              { gerar_parametro(PARAM_SPLAT, $2, NULL); free($2); $$ = NULL; }
+          | ROTULO
+              { gerar_parametro(PARAM_KW, $1, NULL); free($1); $$ = NULL; }
+          | ROTULO expressao
+              { gerar_parametro(PARAM_KW_PADRAO, $1, $2); free($1); free($2); $$ = NULL; }
+          | ELEVADO IDENTIFICADOR
+              { gerar_parametro(PARAM_KWSPLAT, $2, NULL); free($2); $$ = NULL; }
+          ;
+
+/* return, return x e return x, y (devolve um vetor) */
+retorno : RETURN
+            { $$ = trecho_fluxo(gerar_retorno(NULL)); }
+        | RETURN expressao
+            { $$ = trecho_fluxo(gerar_retorno($2)); free($2); }
+        | RETURN expressao VIRGULA expressoes
+            { char *v = formatar("[%s, %s]", $2, $4);
+              $$ = trecho_fluxo(gerar_retorno(v)); free(v); free($2); free($4); }
+        ;
+
+/* chamada sem parênteses: attr_reader :a, :b   raise X, "msg"   def_delegators :@x, :y
+ * (nome seguido de argumentos; um nome sozinho é gerar_uso_identificador) */
+chamada_sem_parenteses
+    : IDENTIFICADOR argumentos
+        { $$ = gerar_chamada($1, $2); free($1); free($2); }
+    ;
 
 /* ---- Issue 12: Blocos, lambdas e procs ----
  * regras: lambda, argumento_bloco */
