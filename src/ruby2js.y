@@ -1654,12 +1654,52 @@ static char *bloco_membro(const char *cabecalho, const char *corpo) {
     return r;
 }
 
+/* o texto [l, fim) contém txt? */
+static int linha_tem(const char *l, const char *fim, const char *txt) {
+    size_t n = strlen(txt);
+    for (const char *p = l; p + n <= fim; p++)
+        if (strncmp(p, txt, n) == 0) return 1;
+    return 0;
+}
+
+/* (issue 16) No JS o this só existe depois do super(): o "super(...);" do corpo do
+ * construtor sobe para antes da primeira instrução que usa this, mesmo que no Ruby
+ * ele venha depois de @x = ... Só mexe numa linha inteira "super(...);" no nível do
+ * corpo; um super com argumento de várias linhas fica onde está.
+ * Devolve NULL se o corpo não tem essa linha. */
+static char *super_antes_do_this(const char *corpo) {
+    const char *s_ini = NULL, *s_fim = NULL;
+    for (const char *l = corpo; *l && !s_ini; ) {
+        const char *fim = strchr(l, '\n');
+        fim = fim ? fim + 1 : l + strlen(l);
+        if (strncmp(l, "super(", 6) == 0 && fim - l >= 9 && strncmp(fim - 3, ");\n", 3) == 0) {
+            s_ini = l; s_fim = fim;
+        }
+        l = fim;
+    }
+    if (!s_ini) return NULL;
+
+    /* ins = começo da instrução (linha sem recuo) que contém o primeiro this */
+    const char *topo = corpo, *ins = NULL;
+    for (const char *l = corpo; l < s_ini && !ins; ) {
+        const char *fim = strchr(l, '\n');
+        fim = fim ? fim + 1 : l + strlen(l);
+        if (*l != ' ' && *l != '}' && *l != ')' && *l != ']') topo = l;
+        if (linha_tem(l, fim, "this")) ins = topo;
+        l = fim;
+    }
+    if (!ins) return strdup(corpo);
+    return formatar("%.*s%.*s%.*s%s", (int)(ins - corpo), corpo, (int)(s_fim - s_ini), s_ini,
+                    (int)(s_ini - ins), ins, s_fim);
+}
+
 /* def initialize(a, b = 0) -> constructor(a, b = 0) { ... }
- * Numa subclasse o JS exige super() antes de usar this: se o corpo não chama
- * super, ele é posto no começo (a issue 16 trata o super com argumentos). */
+ * Numa subclasse o JS exige super() antes de usar this: o super(...) do corpo sobe
+ * (super_antes_do_this) e, se o corpo não chama super, um super() é posto no começo. */
 char *gerar_construtor(const char *assinatura, const char *corpo) {
     int derivada = classe_atual >= 0 && classes[classe_atual].base != NULL;
-    char *c = (derivada && !strstr(corpo, "super(")) ? juntar("super();\n", corpo) : strdup(corpo);
+    char *c = super_antes_do_this(corpo);
+    if (!c) c = (derivada && !strstr(corpo, "super(")) ? juntar("super();\n", corpo) : strdup(corpo);
     char *cabecalho = formatar("constructor(%s)", assinatura);
     char *r = bloco_membro(cabecalho, c);
     free(c); free(cabecalho);
@@ -1759,6 +1799,58 @@ char *gerar_new(const char *classe, const char *args) {
     if (!eh_nome_simples(classe))
         return formatar("new (%s)(%s)", classe, args ? args : "");
     return formatar("new %s(%s)", classe, args ? args : "");
+}
+
+/* ---- Issue 16: super e exceções personalizadas ----
+ *
+ *   class SaldoErro < StandardError          class SaldoErro extends StandardError {
+ *     def initialize(saldo)                    constructor(saldo) {
+ *       @saldo = saldo                           super(`Saldo ${rbToS(saldo)} insuficiente`);
+ *       super("Saldo #{saldo} insuficiente")     this._saldo = saldo;
+ *     end                                      }
+ *   end                                      }
+ *
+ * Uma classe de erro é uma classe comum (gerar_classe) que herda de StandardError
+ * do runtime: a hierarquia, .message (mensagem padrão = nome da classe) e
+ * .ancestors saem de lá; aqui só falta o super. */
+
+/* "b = 2" -> "b" (o parâmetro com valor padrão, como o Ruby repassa no super) */
+static char *nome_do_parametro(const char *p) {
+    const char *igual = strstr(p, " = ");
+    return igual ? formatar("%.*s", (int)(igual - p), p) : strdup(p);
+}
+
+/* super(a, b) / super() / super (args NULL: repassa os parâmetros do método).
+ *   no initialize     super(a, b)                (gerar_construtor leva para o topo)
+ *   em outro método   super.nome(a, b)           (def nome, def self.nome) */
+char *gerar_super(const char *args) {
+    if (topo_metodos < 0 || !pilha_metodos[topo_metodos].em_classe) {
+        fprintf(stderr, "erro na linha %d: super só vale dentro de um método de classe\n", yylineno);
+        exit(1);
+    }
+    Metodo *m = &pilha_metodos[topo_metodos];
+    char *a;
+    if (args) a = strdup(args);
+    else if (m->n_kw > 0 || m->kw_resto) a = strdup("...rb$args");   /* o método recebe tudo em rb$args */
+    else {
+        a = strdup("");
+        for (int i = 0; i < m->n_pos; i++) {
+            char *n = nome_do_parametro(m->pos[i]);
+            char *t = formatar("%s%s%s", a, i > 0 ? ", " : "", n);
+            free(n); free(a);
+            a = t;
+        }
+    }
+    int construtor = !m->estatico && strcmp(m->nome, "initialize") == 0;
+    char *r;
+    if (construtor) r = formatar("super(%s)", a);
+    else {
+        char *js = nome_chamavel(m->nome);
+        r = formatar("super.%s(%s)", js, a);
+        free(js);
+    }
+    free(a);
+    return r;
 }
 
 /* ---- Issue 14: Herança e sobrecarga ---- */
@@ -1975,10 +2067,6 @@ Trecho *gerar_raise(const char *args) {
     return trecho_expressao(chamada);
 }
 
-/* Issue 16 */
-char *gerar_classe_erro(void) { return NULL; }
-char *gerar_super(void) { return NULL; }
-
 /* Issue 17 */
 char *gerar_parametro_bloco(void) { return NULL; }
 char *gerar_chamada_callback(void) { return NULL; }
@@ -2124,6 +2212,7 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> definicao_metodo cabecalho_metodo parametros parametro chamada_sem_parenteses
 %type <str> lambda parametros_lambda nomes_lambda argumento_bloco requisicao   /* issue 12 */
 %type <str> classe corpo_classe membro_classe metodo_classe lista_simbolos   /* issue 13 */
+%type <str> chamada_super                                                    /* issue 16 */
 %type <str> heranca nome_metodo   /* issue 14 */
 %type <trecho> corpo_lambda   /* issue 12 */
 %type <trecho> instrucao modificador condicional senao senao_final retorno
@@ -2322,6 +2411,7 @@ primario  : NUMERO_INTEIRO
               { $$ = gerar_yield(NULL); }
           | YIELD ABRE_PAR argumentos FECHA_PAR
               { $$ = gerar_yield($3); free($3); }
+          | chamada_super      /* issue 16 */
           ;
 
 /* ---- Issue 4: Variáveis e atribuições ----
@@ -2763,6 +2853,9 @@ chamada_sem_parenteses
     /* issue 12: yield x, yield x, y, yield [a, b] */
     | YIELD argumentos
         { $$ = gerar_yield($2); free($2); }
+    /* issue 16: super "msg" e super a, b */
+    | SUPER argumentos
+        { $$ = gerar_super($2); free($2); }
     /* issue 12: executar(3) { |x| ... } e executar(3) do ... end no começo de uma
      * instrução. Como em puts (1 + 2) * 3, o (3) é lido como agrupamento e vira o
      * argumento; o bloco vem depois dele. */
@@ -2983,7 +3076,19 @@ lancamento
         ;
 
 /* ---- Issue 16: Exceções personalizadas ----
- * regras: chamada_super */
+ * regras: chamada_super
+ * (super com argumentos sem parênteses fica em chamada_sem_parenteses)
+ * Como o yield: super sozinho repassa os parâmetros do método; super() não passa nada.
+ * Uma classe de erro (class Erro < StandardError) é a classe comum da issue 13. */
+
+chamada_super
+    : SUPER %prec YIELD_SOZINHO
+        { $$ = gerar_super(NULL); }
+    | SUPER ABRE_PAR FECHA_PAR
+        { $$ = gerar_super(""); }
+    | SUPER ABRE_PAR argumentos FECHA_PAR
+        { $$ = gerar_super($3); free($3); }
+    ;
 
 /* ---- Issue 17: Eventos e callbacks ----
  * regras: parametro_bloco_nomeado */
