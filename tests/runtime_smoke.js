@@ -99,6 +99,15 @@ t('ancestors', () => { class MeuErro extends rt.StandardError {} assert.deepStri
     await rt.rbLoopAsync(async () => { vistos.push(await f.resume()); if (!rt.rbChamar(f, 'alive?')) throw rt.rbBreak; });
     assert.deepStrictEqual(vistos, [1, 2, 3]);
   });
+  // issue 19
+  await t('thread, value, sleep e Process', async () => {
+    const th = new rt.RbThread(async (n) => { await rt.rbSleep(0.01); return n * 2; }, 21);
+    assert.strictEqual(await rt.rbChamar(th, 'value'), 42);
+    const lista = [1, 2].map((n) => new rt.RbThread(async () => n + 1));
+    const valores = await Promise.all(rt.rbChamar(lista, 'map', rt.rbBlocoSimbolo(rt.rbSimbolo('value'))));
+    assert.deepStrictEqual(valores, [2, 3]);
+    assert.strictEqual(typeof rt.rbChamar(rt.Process, 'clock_gettime', rt.Process.CLOCK_MONOTONIC), 'number');
+  });
   // issues 19 a 22
   await t('thread/sleep', async () => { const t0 = rt.rbRelogio(); const ths = [0.05, 0.05].map((d) => new rt.RbThread(async () => { await rt.rbSleep(d); return d; })); const v = await Promise.all(ths.map((x) => x.value())); assert.deepStrictEqual(v, [0.05, 0.05]); assert(rt.rbRelogio() - t0 < 0.09); });
   await t('mutex serializa', async () => { const m = new rt.RbMutex(); let c = 0; await Promise.all([1, 2, 3].map(() => m.synchronize(async () => { const v = c; await rt.rbSleep(0.005); c = v + 1; }))); assert.strictEqual(c, 3); });
@@ -112,7 +121,7 @@ t('ancestors', () => { class MeuErro extends rt.StandardError {} assert.deepStri
   process.stdout.write = antes;
   t('puts/print/p', () => assert.strictEqual(buf, '\na\n1\n2\n\nx1"s"\n2.0\n'));
   // exports: tudo que o MAPA lista existe
-  const lista = 'rbPuts rbPrint rbP rbToS RbFloat rbFloat rbDividir rbResto rbMultiplicar rbPotencia rbNegar RbSimbolo rbSimbolo rbInspect rbClasse rbVerdadeiro rbIgual rbCasa RbHash rbIndice rbDefinirIndice rbPrimeiro rbTamanho rbJuntar rbInserir rbIncluir rbRemover rbDup rbTomar RbRange rbCobre rbEntre rbVazio rbCada rbMapear rbSelecionar rbRejeitar rbContar rbSomar rbShift rbFormat rbMax rbGets rbChomp rbStrip rbSplit rbParaI rbParaF rbDowncase rbUpcase rbTr rbBlocoSimbolo rbMetodo rbHashComPadrao rbSomarOp rbSubtrairOp ArgumentError RbTypeError rbConverterFloat RuntimeError StandardError rbAncestrais RbFiber rbLoop rbLoopAsync RbThread rbSleep rbRelogio RbMutex RbTarefa rbAsync rbVezes RbRactor rbStdin'.split(' ');
+  const lista = 'rbPuts rbPrint rbP rbToS RbFloat rbFloat rbDividir rbResto rbMultiplicar rbPotencia rbNegar RbSimbolo rbSimbolo rbInspect rbClasse rbVerdadeiro rbIgual rbCasa RbHash rbIndice rbDefinirIndice rbPrimeiro rbTamanho rbJuntar rbInserir rbIncluir rbRemover rbDup rbTomar RbRange rbCobre rbEntre rbVazio rbCada rbMapear rbSelecionar rbRejeitar rbContar rbSomar rbShift rbFormat rbMax rbGets rbChomp rbStrip rbSplit rbParaI rbParaF rbDowncase rbUpcase rbTr rbBlocoSimbolo rbMetodo rbHashComPadrao rbSomarOp rbSubtrairOp ArgumentError RbTypeError rbConverterFloat RuntimeError StandardError rbAncestrais RbFiber rbLoop rbLoopAsync RbThread rbSleep rbRelogio Process RbMutex RbTarefa rbAsync rbVezes RbRactor rbStdin'.split(' ');
   t('exports completos', () => { const falta = lista.filter((n) => !(n in rt)); assert.deepStrictEqual(falta, []); });
   console.log(process.exitCode ? 'COM FALHAS' : 'OK: ' + ok + ' verificações');
 })();

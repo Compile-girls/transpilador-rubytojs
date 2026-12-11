@@ -677,6 +677,9 @@ class RbThread {
 }
 function rbSleep(segundos) { return new Promise((r) => setTimeout(r, _n(segundos) * 1000)); }
 function rbRelogio() { return Number(process.hrtime.bigint()) / 1e9; } // Process.clock_gettime
+// Process::CLOCK_MONOTONIC e Process.clock_gettime(...) saem do gerador como
+// Process.CLOCK_MONOTONIC e rbChamar(Process, 'clock_gettime', ...)
+const Process = { CLOCK_MONOTONIC: 'monotonic', clock_gettime: () => rbRelogio() };
 Object.assign(rbMetodos, { value: (t) => t.value() });
 
 // ---- Issue 20: Mutex ----
@@ -751,5 +754,5 @@ module.exports = {
   // issue 16
   rbAncestrais,
   // issues 18 a 23
-  RbFiber, rbLoop, rbLoopAsync, RbThread, rbSleep, rbRelogio, RbMutex, RbTarefa, rbAsync, rbVezes, RbRactor, rbStdin,
+  RbFiber, rbLoop, rbLoopAsync, RbThread, rbSleep, rbRelogio, Process, RbMutex, RbTarefa, rbAsync, rbVezes, RbRactor, rbStdin,
 };

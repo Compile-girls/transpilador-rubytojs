@@ -1014,6 +1014,30 @@ char *gerar_fiber(const char *bloco);                                   /* issue
 char *gerar_fiber_yield(const char *args);
 char *gerar_loop(const char *bloco);
 
+/* (issue 19) defs que esperam (sleep, thread.value...) viram async e as chamadas
+ * a eles levam await. usou_thread: já houve Thread.new, então .value espera um
+ * Thread (sem isso um attr_reader :value comum ganharia await). */
+static char **metodos_async = NULL;
+static int n_metodos_async = 0;
+static int usou_thread = 0;
+
+static int metodo_async(const char *nome) {
+    return lista_tem(metodos_async, n_metodos_async, nome);
+}
+
+/* js -> (await js), e libera o js */
+static char *esperar(char *js) {
+    char *r = formatar("(await %s)", js);
+    free(js);
+    return r;
+}
+
+char *gerar_thread(const char *args, const char *bloco);                 /* issue 19 */
+char *gerar_value(const char *alvo, int lista);
+char *gerar_sleep(const char *args);
+char *gerar_escopo_constante(const char *escopo, const char *nome);
+char *marcar_funcao_async(const char *nome, const char *corpo);
+
 /* (adiantado pela issue 5, para .class e .inspect) alvo.nome(args)
  * Chamada em objeto é sempre chamada de método, com ou sem parênteses:
  *   obj.nome  e  obj.nome()  ->  rbChamar(obj, 'nome')
@@ -1027,6 +1051,12 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
      * classes do JS com o mesmo sentido: ficam como chamada de método comum. */
     if (strcmp(nome, "new") == 0 && !classe_sem_new_do_js(alvo))
         return gerar_new(alvo, args);
+    /* (issue 19) thread.value e threads.map(&:value) esperam os threads */
+    if (usou_thread && strcmp(nome, "value") == 0 && !args)
+        return gerar_value(alvo, 0);
+    if (usou_thread && strcmp(nome, "map") == 0 && args &&
+        strcmp(args, "rbBlocoSimbolo(rbSimbolo('value'))") == 0)
+        return gerar_value(alvo, 1);
     /* (issue 18) fiber.resume(v): o resume do RbFiber é async */
     if (strcmp(nome, "resume") == 0)
         return formatar("(await rbChamar(%s, 'resume'%s%s))", alvo, args ? ", " : "", args ? args : "");
@@ -1036,8 +1066,9 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
      * objeto com método call também vale. */
     if (strcmp(nome, "call") == 0 && eh_nome_simples(alvo))
         return gerar_chamada_callback(alvo, args);
-    if (args) return formatar("rbChamar(%s, '%s', %s)", alvo, nome, args);
-    return formatar("rbChamar(%s, '%s')", alvo, nome);
+    char *r = args ? formatar("rbChamar(%s, '%s', %s)", alvo, nome, args)
+                   : formatar("rbChamar(%s, '%s')", alvo, nome);
+    return metodo_async(nome) ? esperar(r) : r;   /* (issue 19) def async */
 }
 /* Chamada de função sem objeto: format(...), foo(1, 2)... (definida na issue 11) */
 char *gerar_chamada_funcao(const char *nome, const char *args);
@@ -1061,19 +1092,16 @@ char *gerar_chamada_bloco(
     if (strcmp(alvo, "Fiber") == 0 && strcmp(nome, "new") == 0)
         return gerar_fiber(bloco);
 
+    /* (issue 19) Thread.new(a) do |x| ... end */
+    if (strcmp(alvo, "Thread") == 0 && strcmp(nome, "new") == 0)
+        return gerar_thread(args, bloco);
+
     if (strcmp(alvo, "Hash") == 0 && strcmp(nome, "new") == 0)
         return formatar("rbHashComPadrao(%s)", bloco);
 
-    if (args)
-        return formatar(
-            "rbChamar(%s, '%s', %s, %s)",
-            alvo, nome, args, bloco
-        );
-
-    return formatar(
-        "rbChamar(%s, '%s', %s)",
-        alvo, nome, bloco
-    );
+    char *r = args ? formatar("rbChamar(%s, '%s', %s, %s)", alvo, nome, args, bloco)
+                   : formatar("rbChamar(%s, '%s', %s)", alvo, nome, bloco);
+    return metodo_async(nome) ? esperar(r) : r;   /* (issue 19) def async */
 }
 
 /* ---- Issue 11: métodos e parâmetros ---- */
@@ -1344,18 +1372,32 @@ char *gerar_metodo(Trecho *corpo) {
         miolo = tc;
     }
     char *todo = juntar(prologo, miolo);
+    /* (issue 19) corpo que espera (sleep, value...): o método vira async; o
+     * construtor não pode ser async */
+    char *asinc = construtor ? strdup("") : marcar_funcao_async(m->nome, todo);
     char *r;
     if (!m->em_classe) {
         char *indentado = indentar(todo);
-        r = formatar("function %s(%s) {\n%s}\n", js, assinatura, indentado);
+        r = formatar("%sfunction %s(%s) {\n%s}\n", asinc, js, assinatura, indentado);
         free(indentado);
     } else if (construtor) {
         r = gerar_construtor(assinatura, todo);
     } else if (m->estatico) {
         r = gerar_metodo_classe(m->nome, assinatura, todo);
+        if (*asinc) {   /* static nome(...) -> static async nome(...) */
+            char *a = formatar("static %s%s", asinc, r + strlen("static "));
+            free(r);
+            r = a;
+        }
     } else {
         r = gerar_metodo_instancia(m->nome, assinatura, todo);
+        if (*asinc) {
+            char *a = juntar(asinc, r);
+            free(r);
+            r = a;
+        }
     }
+    free(asinc);
 
     free(js); free(locais); free(texto); free(assinatura); free(prologo);
     free(miolo); free(todo);
@@ -1399,12 +1441,15 @@ char *gerar_delegacao(const char *args);
  * método de self (saldo -> rbChamar(this, 'saldo')), a não ser que o nome seja uma
  * função solta do programa (def fora de classe); fora de classe é chamada de função. */
 static char *chamada_de_funcao(const char *nome, const char *args) {
-    if (em_metodo_de_classe() && !lista_tem(metodos_definidos, n_metodos_definidos, nome))
-        return formatar("rbChamar(this, '%s'%s%s)", nome, args && *args ? ", " : "", args ? args : "");
-    char *js = nome_chamavel(nome);
-    char *r = formatar("%s(%s)", js, args ? args : "");
-    free(js);
-    return r;
+    char *r;
+    if (em_metodo_de_classe() && !lista_tem(metodos_definidos, n_metodos_definidos, nome)) {
+        r = formatar("rbChamar(this, '%s'%s%s)", nome, args && *args ? ", " : "", args ? args : "");
+    } else {
+        char *js = nome_chamavel(nome);
+        r = formatar("%s(%s)", js, args ? args : "");
+        free(js);
+    }
+    return metodo_async(nome) ? esperar(r) : r;   /* (issue 19) def async */
 }
 
 /* chamada de função sem objeto: nome(args), e também nome args (sem parênteses).
@@ -1435,6 +1480,8 @@ char *gerar_chamada_funcao(const char *nome, const char *args) {
             return formatar("rbFormat(%s)", args ? args : "");
         if (strcmp(nome, "gets") == 0)
             return strdup("rbGets()");
+        if (strcmp(nome, "sleep") == 0)   /* issue 19 */
+            return gerar_sleep(args);
         if (strcmp(nome, "raise") == 0)
             return formatar("rbRaise(%s)", args ? args : "");
     }
@@ -2136,12 +2183,61 @@ char *gerar_loop(const char *bloco) {
     return r;
 }
 
-/* Issue 19 */
-char *gerar_thread(void) { return NULL; }
-char *gerar_value(void) { return NULL; }
-char *gerar_sleep(void) { return NULL; }
-char *gerar_escopo_constante(void) { return NULL; }
-char *marcar_funcao_async(void) { return NULL; }
+/* ---- Issue 19: Threads ----
+ *
+ *   Thread.new(n) do |x| ... end    ->  new RbThread(async (x) => { ... }, n)
+ *   thread.value                    ->  (await rbChamar(thread, 'value'))
+ *   threads.map(&:value)            ->  (await Promise.all(rbChamar(threads, 'map', ...)))
+ *   sleep 0.1                       ->  (await rbSleep(0.1))
+ *   Process::CLOCK_MONOTONIC        ->  Process.CLOCK_MONOTONIC   (gerar_escopo_constante)
+ *   Process.clock_gettime(x)        ->  rbChamar(Process, 'clock_gettime', x)  (o Process é do runtime)
+ *
+ * Quem espera usa await, e o await só vale dentro de uma função async. Por isso:
+ *   - o bloco do Thread.new vira async se usa await (gerar_thread);
+ *   - um def cujo corpo usa await vira async (marcar_funcao_async) e as chamadas
+ *     a ele, feitas depois da definição, levam await (esperar). Como a chamada
+ *     leva await, o def que chama também vira async: vale em cadeia.
+ * Limite: o await dentro de um bloco comum (each, map, times...) gera JS inválido,
+ * como o resume da issue 18. */
+
+/* Thread.new(args) do |x| ... end (bloco já gerado) */
+char *gerar_thread(const char *args, const char *bloco) {
+    usou_thread = 1;
+    char *fn = strstr(bloco, "await ") ? funcao_async(bloco) : strdup(bloco);
+    char *r = formatar("new RbThread(%s%s%s)", fn, args ? ", " : "", args ? args : "");
+    free(fn);
+    return r;
+}
+
+/* thread.value, ou threads.map(&:value) quando lista é 1: espera o resultado.
+ * (A chamada vem pronta de gerar_chamada_metodo; aqui só entra o await.) */
+char *gerar_value(const char *alvo, int lista) {
+    if (lista) {
+        char *r = formatar("(await Promise.all(rbChamar(%s, 'map', rbBlocoSimbolo(rbSimbolo('value')))))", alvo);
+        return r;
+    }
+    return formatar("(await rbChamar(%s, 'value'))", alvo);
+}
+
+/* sleep 0.1 -> (await rbSleep(0.1)). sleep sem argumento (dorme para sempre no
+ * Ruby) não é suportado: vira rbSleep(0). */
+char *gerar_sleep(const char *args) {
+    return formatar("(await rbSleep(%s))", args && *args ? args : "0");
+}
+
+/* Process::CLOCK_MONOTONIC e Conta::LIMITE -> Process.CLOCK_MONOTONIC, Conta.LIMITE
+ * (a constante da classe é static: issue 13) */
+char *gerar_escopo_constante(const char *escopo, const char *nome) {
+    return formatar("%s.%s", escopo, nome);
+}
+
+/* O def (ou método de classe) cujo corpo espera vira async: devolve o prefixo
+ * "async " ou "". Registra o nome para que as chamadas seguintes levem await. */
+char *marcar_funcao_async(const char *nome, const char *corpo) {
+    if (!strstr(corpo, "await ")) return strdup("");
+    if (!metodo_async(nome)) lista_add(&metodos_async, &n_metodos_async, nome);
+    return strdup("async ");
+}
 
 /* Issue 20 */
 char *gerar_mutex(void) { return NULL; }
@@ -2276,6 +2372,7 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> lambda parametros_lambda nomes_lambda argumento_bloco requisicao   /* issue 12 */
 %type <str> classe corpo_classe membro_classe metodo_classe lista_simbolos   /* issue 13 */
 %type <str> parametro_bloco_nomeado                                          /* issue 17 */
+%type <str> constante_com_escopo                                             /* issue 19 */
 %type <str> chamada_super                                                    /* issue 16 */
 %type <str> heranca nome_metodo   /* issue 14 */
 %type <trecho> corpo_lambda   /* issue 12 */
@@ -2476,6 +2573,7 @@ primario  : NUMERO_INTEIRO
           | YIELD ABRE_PAR argumentos FECHA_PAR
               { $$ = gerar_yield($3); free($3); }
           | chamada_super      /* issue 16 */
+          | constante_com_escopo   /* issue 19: Process::CLOCK_MONOTONIC */
           /* issue 18: Fiber.yield, Fiber.yield() e Fiber.yield(x), como o yield. Com
            * argumento sem parênteses (Fiber.yield x) é a chamada_sem_parenteses. */
           | FIBER_YIELD %prec YIELD_SOZINHO
@@ -3184,7 +3282,18 @@ parametro_bloco_nomeado
  * aceitar argumento sem parênteses, como o yield (primario e chamada_sem_parenteses). */
 
 /* ---- Issue 19: Threads ----
- * regras: constante_com_escopo */
+ * regras: constante_com_escopo
+ * Thread.new(a) do ... end, thread.value, threads.map(&:value), sleep e
+ * Process.clock_gettime(...) são chamada e bloco comuns (gerar_chamada_bloco,
+ * gerar_chamada_metodo e gerar_chamada_funcao chamam gerar_thread, gerar_value e
+ * gerar_sleep). A única regra nova é a constante com escopo (A::B). */
+
+constante_com_escopo
+    : CONSTANTE DOIS_PONTOS_DUPLO CONSTANTE
+        { $$ = gerar_escopo_constante($1, $3); free($1); free($3); }
+    | constante_com_escopo DOIS_PONTOS_DUPLO CONSTANTE
+        { char *r = gerar_escopo_constante($1, $3); free($1); free($3); $$ = r; }
+    ;
 
 /* ---- Issue 20: Mutex ----
  * regras: reutiliza chamada e bloco */

@@ -505,7 +505,10 @@ ESPACO      [ \t]
 <INITIAL,INTERP>"Fiber"[ \t]*"."[ \t]*"yield"/[^A-Za-z0-9_?!] { DEVOLVE(FIBER_YIELD); }
 
   /* ---- Issue 19: Threads ----
-   * tokens: DOIS_PONTOS_DUPLO */
+   * tokens: DOIS_PONTOS_DUPLO
+   * :: (Process::CLOCK_MONOTONIC, Conta::LIMITE). Vence o : de uma letra por ser mais
+   * longo; o símbolo (:nome) não casa aqui porque depois do primeiro : vem outro :. */
+<INITIAL,INTERP>"::"  { DEVOLVE(DOIS_PONTOS_DUPLO); }
 
   /* ---- Issue 23: Referências e escopos ----
    * tokens: VAR_GLOBAL, VAR_CLASSE */
