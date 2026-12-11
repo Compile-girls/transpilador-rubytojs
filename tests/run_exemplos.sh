@@ -15,11 +15,12 @@ for rb in "$raiz"/tests/exemplos/*.rb; do
     nome=$(basename "$rb" .rb)
     js="$raiz/build/$nome.js"
     obtido="$raiz/build/$nome.txt"
-    "$raiz/src/ruby2js" "$rb" "$js" && node "$js" > "$obtido"
+    entrada="${rb%.rb}.in"; [ -f "$entrada" ] || entrada=/dev/null   # entrada do gets
+    "$raiz/src/ruby2js" "$rb" "$js" && node "$js" < "$entrada" > "$obtido"
     if ! diff -u "${rb%.rb}.out" "$obtido"; then
         echo "FALHOU: $nome"; falhas=$((falhas + 1)); continue
     fi
-    if command -v ruby > /dev/null && ! ruby "$rb" | diff -u - "$obtido"; then
+    if command -v ruby > /dev/null && ! ruby "$rb" < "$entrada" | diff -u - "$obtido"; then
         echo "DIFERE DO RUBY: $nome"; falhas=$((falhas + 1)); continue
     fi
     echo "ok: $nome"

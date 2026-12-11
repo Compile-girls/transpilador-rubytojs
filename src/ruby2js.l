@@ -428,6 +428,20 @@ ESPACO      [ \t]
   /* ---- Issue 11: Métodos e parâmetros ----
    * tokens: DEF, RETURN */
 
+  /* depois do def entra no estado METODO (como depois de um ponto): o nome do
+   * método é sempre IDENTIFICADOR e pode terminar em ? ou ! (def par?(n)).
+   * O estado termina sozinho quando o nome é lido (SAI_METODO). */
+<INITIAL,INTERP>"def"     { yy_push_state(METODO); DEVOLVE(DEF); }
+<INITIAL,INTERP>"return"  { DEVOLVE(RETURN); }
+
+  /* chamada em cadeia que continua na linha de baixo:
+   *     lista
+   *       .map { ... }
+   * Uma quebra de linha seguida de espaços (ou linhas em branco) e de um .nome
+   * não termina o comando. O .. de um intervalo não conta (depois do ponto tem
+   * que vir uma letra). */
+\n/([ \t\r\n]|#[^\n]*)*\.[A-Za-z_]   { /* o comando continua na próxima linha */ }
+
   /* ---- Issue 12: Blocos, lambdas e procs ----
    * tokens: SETA, E_COMERCIAL, YIELD, REQUIRE */
 
@@ -461,6 +475,14 @@ ESPACO      [ \t]
    * qualquer nome pode terminar em ? ou ! (lista.include?(x), lista.sort!). */
 
 <METODO>{MINUSCULA}{IDENT_CHAR}*[?!]   { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+
+  /* (issue 11) par?(4) e salvar!(x): o ? ou ! colado no nome faz parte dele, como
+   * no Ruby. Não vale se vier um = depois, para a.size!=0 continuar sendo !=.
+   * Num ternário escreva espaço antes do ? (x ? a : b). */
+<INITIAL,INTERP>{MINUSCULA}{IDENT_CHAR}*[?!]/[^=] {
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(IDENTIFICADOR);
+               }
 <INITIAL,INTERP,METODO>"empty?"        { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
 <INITIAL,INTERP,METODO>"block_given?"  { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
 
