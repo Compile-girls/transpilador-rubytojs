@@ -171,7 +171,7 @@ function rbClasse(v) {
   if (v instanceof RbHash) return rbClasseNomeada('Hash');
   if (v instanceof RbRange) return rbClasseNomeada('Range');
   if (v instanceof RbClasse) return rbClasseNomeada('Class'); // 1.class.class
-  if (typeof v === 'function') return rbClasseNomeada('Proc');
+  if (typeof v === 'function') return _ehClasseJs(v) ? rbClasseNomeada('Class') : rbClasseNomeada('Proc'); // Conta.class
   return v.constructor;
 }
 Object.assign(rbMetodos, { class: rbClasse, inspect: rbInspect });
@@ -517,12 +517,17 @@ function rbRaise(classe, mensagem) {
 // rbChamar(obj, 'nome', ...args): usado por gerar_chamada_metodo quando o
 // nome não é conhecido em tempo de geração. Objeto de classe do usuário com
 // o método próprio tem prioridade; senão vale a tabela rbMetodos.
+// (issue 13) A classe do usuário (class Conta) também: Conta.criar chama o
+// método static, mesmo que a tabela rbMetodos tenha um método de mesmo nome.
+function _ehClasseJs(o) {
+  return typeof o === 'function' && /^class\s/.test(Function.prototype.toString.call(o));
+}
 function _ehEmbutido(o) {
   return o === null || o === undefined || typeof o !== 'object' || Array.isArray(o) ||
     o instanceof RbHash || o instanceof RbRange || o instanceof RbFloat || o instanceof RbSimbolo;
 }
 function rbChamar(obj, nome, ...args) {
-  if (!_ehEmbutido(obj) && typeof obj[nome] === 'function') return obj[nome](...args);
+  if ((!_ehEmbutido(obj) || _ehClasseJs(obj)) && typeof obj[nome] === 'function') return obj[nome](...args);
   if (Object.prototype.hasOwnProperty.call(rbMetodos, nome)) return rbMetodos[nome](obj, ...args);
   if (obj !== null && obj !== undefined && typeof obj[nome] === 'function') return obj[nome](...args);
   throw new StandardError("undefined method '" + nome + "' for " + rbInspect(obj));

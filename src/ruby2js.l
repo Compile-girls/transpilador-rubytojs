@@ -165,6 +165,10 @@ ESPACO      [ \t]
 ")"            { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_PAR); }
 <INITIAL,INTERP>"," { DEVOLVE(VIRGULA); }
 
+  /* (issue 13) ; separa comandos na mesma linha: class Erro < StandardError; end.
+   * Vale como uma quebra de linha, mas não se repete nem abre o arquivo. */
+";"            { if (ultimo != 0 && ultimo != FIMDELINHA) DEVOLVE(FIMDELINHA); }
+
 <INITIAL,METODO><<EOF>> {
                  /* fecha o último comando (se faltou \n) e devolve
                   * FIMARQUIVO uma única vez; depois encerra (0) */
@@ -460,7 +464,23 @@ ESPACO      [ \t]
 <INITIAL,INTERP>"require" { DEVOLVE(REQUIRE); }
 
   /* ---- Issue 13: Classes e objetos ----
-   * tokens: CLASS, SELF, VAR_INSTANCIA */
+   * tokens: CLASS, SELF, VAR_INSTANCIA
+   * Depois de um ponto (obj.class, obj.self) o estado METODO não enxerga estas
+   * regras, e o nome sai como IDENTIFICADOR. */
+
+<INITIAL,INTERP>"class"  { DEVOLVE(CLASS); }
+<INITIAL,INTERP>"self"   { DEVOLVE(SELF); }
+
+  /* def self.criar: o def entra no estado METODO e o self vira SELF só quando vem
+   * um ponto logo depois (def self.x); o ponto é lido a seguir, como em obj.x */
+<METODO>"self"/"."       { SAI_METODO(); DEVOLVE(SELF); }
+
+  /* @nome: o texto vai COM o @ (gerar_atribuicao usa o @ para saber que é uma
+   * variável de instância). :@nome, como símbolo, é lido pela regra de SIMBOLO. */
+<INITIAL,INTERP>"@"[A-Za-z_]{IDENT_CHAR}* {
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(VAR_INSTANCIA);
+               }
 
   /* ---- Issue 15: Tratamento de exceções ----
    * tokens: BEGIN_BLOCO, RESCUE, ENSURE, RAISE, SETA_HASH */
