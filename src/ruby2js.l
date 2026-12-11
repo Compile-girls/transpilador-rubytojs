@@ -483,7 +483,12 @@ ESPACO      [ \t]
                }
 
   /* ---- Issue 15: Tratamento de exceções ----
-   * tokens: BEGIN_BLOCO, RESCUE, ENSURE, RAISE, SETA_HASH */
+   * Palavras reservadas para tratamento de exceções. */
+
+<INITIAL,INTERP>"begin"  { DEVOLVE(BEGIN_BLOCO); }
+<INITIAL,INTERP>"rescue" { DEVOLVE(RESCUE); }
+<INITIAL,INTERP>"ensure" { DEVOLVE(ENSURE); }
+<INITIAL,INTERP>"raise"  { DEVOLVE(RAISE); }
 
   /* ---- Issue 16: Exceções personalizadas ----
    * tokens: SUPER */

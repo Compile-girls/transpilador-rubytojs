@@ -1788,10 +1788,192 @@ char *gerar_operador(const char *nome) {
 }
 
 /* Issue 15 */
-char *gerar_tratamento(void) { return NULL; }
-char *gerar_resgate(void) { return NULL; }
-char *gerar_garantia(void) { return NULL; }
-char *gerar_raise(void) { return NULL; }
+Trecho *gerar_resgate(Trecho *corpo, char *classe, char *variavel) {
+    char *texto = como_comandos(corpo);
+
+    if (variavel) {
+        char *chamada = formatar("%s()", variavel);
+        size_t tamanho = strlen(texto);
+        size_t tamanho_var = strlen(variavel);
+        size_t tamanho_chamada = strlen(chamada);
+
+        char *corrigido = malloc(tamanho + 1);
+        char *origem = texto;
+        char *destino = corrigido;
+        char *achado;
+
+        while ((achado = strstr(origem, chamada)) != NULL) {
+            size_t antes = achado - origem;
+            memcpy(destino, origem, antes);
+            destino += antes;
+            memcpy(destino, variavel, tamanho_var);
+            destino += tamanho_var;
+            origem = achado + tamanho_chamada;
+        }
+
+        strcpy(destino, origem);
+        free(texto);
+        free(chamada);
+        texto = corrigido;
+    }
+
+    char *ind = indentar(texto);
+    char *condicao = strdup("true");
+
+    if (classe) {
+        free(condicao);
+        char *nome = gerar_variavel(classe);
+        condicao = formatar("rb$erro instanceof %s", nome);
+        free(nome);
+        free(classe);
+    }
+
+    char *js;
+
+    if (variavel) {
+        js = formatar(
+            "if (!rb$capturado && (%s)) {\n"
+            "rb$capturado = true;\n"
+            "let %s = rb$erro;\n"
+            "%s}\n",
+            condicao, variavel, ind
+        );
+    } else {
+        js = formatar(
+            "if (!rb$capturado && (%s)) {\n"
+            "rb$capturado = true;\n"
+            "%s}\n",
+            condicao, ind
+        );
+    }
+
+    free(condicao);
+    free(variavel);
+    free(texto);
+    free(ind);
+    liberar_trecho(corpo);
+
+    return novo_trecho(js, strdup("null"));
+}
+
+Trecho *gerar_garantia(Trecho *corpo) {
+    char *texto = como_comandos(corpo);
+
+    liberar_trecho(corpo);
+
+    return novo_trecho(texto, strdup("null"));
+}
+
+
+Trecho *gerar_tratamento(Trecho *corpo, Trecho *resgates,
+                         Trecho *alternativa, Trecho *garantia) {
+    char *texto = como_comandos(corpo);
+    char *ind = indentar(texto);
+
+    char *js = formatar(
+        "{\n"
+        "let rb$semErro = false;\n"
+        "try {\n"
+        "%s"
+        "rb$semErro = true;\n"
+        "}",
+        ind
+    );
+
+    if (resgates) {
+        char *parte = como_comandos(resgates);
+        char *ind_resgates = indentar(parte);
+
+        char *novo = formatar(
+            " catch (rb$erro) {\n"
+            "let rb$capturado = false;\n"
+            "%s"
+            "if (!rb$capturado) throw rb$erro;\n"
+            "}\n",
+            ind_resgates
+        );
+
+        char *combinado = juntar(js, novo);
+
+        free(js);
+        free(parte);
+        free(ind_resgates);
+        free(novo);
+
+        js = combinado;
+        liberar_trecho(resgates);
+    } else {
+        char *novo = juntar(js, " catch (rb$erro) { throw rb$erro; }\n");
+        free(js);
+        js = novo;
+    }
+
+    if (alternativa) {
+        char *parte = como_comandos(alternativa);
+        char *ind_alternativa = indentar(parte);
+
+        char *novo = formatar(
+            "if (rb$semErro) {\n"
+            "%s"
+            "}\n",
+            ind_alternativa
+        );
+
+        char *combinado = juntar(js, novo);
+
+        free(js);
+        free(parte);
+        free(ind_alternativa);
+        free(novo);
+
+        js = combinado;
+        liberar_trecho(alternativa);
+    }
+
+    int tem_garantia = (garantia != NULL);
+
+    if (garantia) {
+        char *parte = como_comandos(garantia);
+        char *ind_garantia = indentar(parte);
+
+        char *js_fechado = juntar(js, "\n}\n");
+        char *ind_js = indentar(js_fechado);
+
+        char *envolvido = formatar(
+            "try {\n%s} finally {\n%s}\n",
+            ind_js,
+            ind_garantia
+        );
+
+        free(js);
+        free(parte);
+        free(ind_garantia);
+        free(js_fechado);
+        free(ind_js);
+
+        js = envolvido;
+        liberar_trecho(garantia);
+    }
+
+    char *comando = tem_garantia ? strdup(js) : juntar(js, "\n}\n");
+    char *retorno = juntar(comando, "return null;\n");
+
+    free(texto);
+    free(ind);
+    free(js);
+    liberar_trecho(corpo);
+
+    Trecho *resultado = novo_trecho(comando, strdup("null"));
+    resultado->retorno = retorno;
+
+    return resultado;
+}
+
+
+Trecho *gerar_raise(const char *args) {
+    char *chamada = formatar("rbRaise(%s)", args ? args : "");
+    return trecho_expressao(chamada);
+}
 
 /* Issue 16 */
 char *gerar_classe_erro(void) { return NULL; }
@@ -1944,8 +2126,8 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> classe corpo_classe membro_classe metodo_classe lista_simbolos   /* issue 13 */
 %type <str> heranca nome_metodo   /* issue 14 */
 %type <trecho> corpo_lambda   /* issue 12 */
-%type <trecho> retorno
-%type <trecho> instrucao modificador condicional senao senao_final
+%type <trecho> instrucao modificador condicional senao senao_final retorno
+%type <trecho> tratamento lancamento resgates garantia alternativa
 %type <trecho> casos resto_casos corpo linhas controle
 
 
@@ -1989,6 +2171,8 @@ instrucao : saida
           | chamada_sem_parenteses { $$ = trecho_chamada($1); }     /* issue 11 e 12 */
           | requisicao { $$ = trecho_declaracao($1); }              /* issue 12 */
           | classe { $$ = trecho_declaracao($1); }                  /* issue 13 */
+          | tratamento { $$ = $1; }
+          | lancamento { $$ = $1; }
           ;
 
 /* ---- Issue 2: Strings e saída ----
@@ -2104,6 +2288,18 @@ primario  : NUMERO_INTEIRO
           | string
           | IDENTIFICADOR %prec IDENTIFICADOR_SOZINHO
               { $$ = gerar_uso_identificador($1); free($1); }
+          | CONSTANTE ABRE_PAR expressao FECHA_PAR
+              {
+                  if (strcmp($1, "Float") == 0)
+                      $$ = formatar("rbConverterFloat(%s)", $3);
+                  else {
+                      char *nome = gerar_variavel($1);
+                      $$ = formatar("%s(%s)", nome, $3);
+                      free(nome);
+                  }
+                  free($1);
+                  free($3);
+              }
           | CONSTANTE
               { $$ = gerar_variavel($1); free($1); }
           | chamada_funcao     /* issue 11: primario, para aceitar format(...).tr(...) */
@@ -2710,6 +2906,81 @@ nome_metodo
 
 /* ---- Issue 15: Tratamento de exceções ----
  * regras: tratamento, resgates, resgate, garantia, lancamento */
+
+lancamento
+    : RAISE
+        { $$ = gerar_raise(NULL); }
+
+    | RAISE expressao
+        { $$ = gerar_raise($2); free($2); }
+
+    | RAISE expressao VIRGULA expressao
+        {
+            char *args = formatar("%s, %s", $2, $4);
+            $$ = gerar_raise(args);
+            free(args);
+            free($2);
+            free($4);
+        }
+    ;
+
+    tratamento
+        : BEGIN_BLOCO FIMDELINHA corpo resgates alternativa garantia END
+            {
+                $$ = gerar_tratamento($3, $4, $5, $6);
+            }
+        ;
+
+    resgates
+        : /* vazio */
+            { $$ = NULL; }
+        | RESCUE FIMDELINHA corpo
+            { $$ = gerar_resgate($3, NULL, NULL); }
+        | RESCUE CONSTANTE FIMDELINHA corpo
+            { $$ = gerar_resgate($4, $2, NULL); }
+        | RESCUE CONSTANTE SETA_HASH IDENTIFICADOR FIMDELINHA corpo
+            {
+                $$ = gerar_resgate($6, $2, $4);
+            }
+        | resgates RESCUE FIMDELINHA corpo
+            {
+                Trecho *novo = gerar_resgate($4, NULL, NULL);
+                char *a = como_comandos($1);
+                char *b = como_comandos(novo);
+                char *j = juntar(a, b);
+                $$ = novo_trecho(j, strdup("null"));
+                free(a);
+                free(b);
+                liberar_trecho($1);
+                liberar_trecho(novo);
+            }
+        | resgates RESCUE CONSTANTE FIMDELINHA corpo
+            {
+                Trecho *novo = gerar_resgate($5, $3, NULL);
+                char *a = como_comandos($1);
+                char *b = como_comandos(novo);
+                char *j = juntar(a, b);
+                $$ = novo_trecho(j, strdup("null"));
+                free(a);
+                free(b);
+                liberar_trecho($1);
+                liberar_trecho(novo);
+            }
+        ;
+
+    alternativa
+        : /* vazio */
+            { $$ = NULL; }
+        | ELSE FIMDELINHA corpo
+            { $$ = $3; }
+        ;
+
+    garantia
+        : /* vazio */
+            { $$ = NULL; }
+        | ENSURE FIMDELINHA corpo
+            { $$ = gerar_garantia($3); }
+        ;
 
 /* ---- Issue 16: Exceções personalizadas ----
  * regras: chamada_super */

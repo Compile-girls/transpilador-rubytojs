@@ -507,10 +507,29 @@ function rbKwVerificar(kw, nomes) { // sem **opcoes, nome desconhecido é erro
 class RbRetorno { constructor(valor) { this.valor = valor; } }
 
 // raise Classe, "mensagem" / raise "mensagem" / raise objeto_de_erro
-function rbRaise(classe, mensagem) {
-  if (typeof classe === 'string') throw new RuntimeError(classe);
-  if (typeof classe === 'function') throw new classe(mensagem);
-  throw classe;
+function rbRaise(classe, mensagem, excecaoAtual) {
+  // raise sozinho: relança a exceção capturada
+  if (arguments.length === 0) {
+    if (excecaoAtual) throw excecaoAtual;
+    throw new RuntimeError("No current exception to reraise");
+  }
+
+  // raise "mensagem"
+  if (typeof classe === 'string') {
+    throw new RuntimeError(classe);
+  }
+
+  // raise Classe, "mensagem"
+  if (typeof classe === 'function') {
+    throw new classe(mensagem);
+  }
+
+  // raise objeto_de_erro
+  if (classe instanceof Error) {
+    throw classe;
+  }
+
+  throw new RbTypeError("exception class/object expected");
 }
 
 // ---- Issue 12: Blocos, lambdas e procs ----
