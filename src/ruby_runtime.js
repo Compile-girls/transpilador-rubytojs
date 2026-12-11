@@ -710,7 +710,12 @@ class RbTarefa {
   async wait() { return this.promessa; }
 }
 function rbAsync(fn) { return new RbTarefa(fn).promessa; } // Async do |parent| ... end
-function rbVezes(n, fn) { const r = []; for (let i = 0; i < n; i++) r.push(fn(i)); return r; } // n.times
+// n.times; sem bloco (3.times.map { }) é a lista 0...n
+function rbVezes(n, fn) {
+  const r = [];
+  for (let i = 0; i < n; i++) r.push(typeof fn === 'function' ? fn(i) : i);
+  return r;
+}
 Object.assign(rbMetodos, { times: rbVezes, wait: (t) => t.wait() });
 
 // ---- Issue 22: Ractors ----

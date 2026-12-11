@@ -1040,6 +1040,7 @@ char *gerar_loop(const char *bloco);
 static char **metodos_async = NULL;
 static int n_metodos_async = 0;
 static int usou_thread = 0;
+static int usou_async = 0;   /* (issue 21) require "async": .async, .sleep e .wait esperam */
 
 static int metodo_async(const char *nome) {
     return lista_tem(metodos_async, n_metodos_async, nome);
@@ -1060,6 +1061,10 @@ char *marcar_funcao_async(const char *nome, const char *corpo);
 static char *funcao_async(const char *bloco);                            /* issue 20 */
 char *gerar_mutex(void);
 char *gerar_synchronize(const char *alvo, const char *bloco);
+char *gerar_async(const char *bloco);                                    /* issue 21 */
+char *gerar_tarefa(const char *alvo, const char *bloco);
+char *gerar_wait(const char *alvo, int lista);
+char *gerar_constante_com_bloco(const char *nome, const char *bloco);
 
 /* (adiantado pela issue 5, para .class e .inspect) alvo.nome(args)
  * Chamada em objeto é sempre chamada de método, com ou sem parênteses:
@@ -1083,6 +1088,14 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
     if (usou_thread && strcmp(nome, "map") == 0 && args &&
         strcmp(args, "rbBlocoSimbolo(rbSimbolo('value'))") == 0)
         return gerar_value(alvo, 1);
+    /* (issue 21) tarefa.wait, tarefas.map(&:wait) e tarefa.sleep(s) esperam */
+    if (usou_async && strcmp(nome, "wait") == 0 && !args)
+        return gerar_wait(alvo, 0);
+    if (usou_async && (strcmp(nome, "map") == 0 || strcmp(nome, "each") == 0) && args &&
+        strcmp(args, "rbBlocoSimbolo(rbSimbolo('wait'))") == 0)
+        return gerar_wait(alvo, 1);
+    if (usou_async && strcmp(nome, "sleep") == 0 && args)
+        return esperar(formatar("rbChamar(%s, 'sleep', %s)", alvo, args));
     /* (issue 18) fiber.resume(v): o resume do RbFiber é async */
     if (strcmp(nome, "resume") == 0)
         return formatar("(await rbChamar(%s, 'resume'%s%s))", alvo, args ? ", " : "", args ? args : "");
@@ -1121,6 +1134,10 @@ char *gerar_chamada_bloco(
     /* (issue 19) Thread.new(a) do |x| ... end */
     if (strcmp(alvo, "Thread") == 0 && strcmp(nome, "new") == 0)
         return gerar_thread(args, bloco);
+
+    /* (issue 21) parent.async do |tarefa| ... end */
+    if (usou_async && strcmp(nome, "async") == 0 && !args)
+        return gerar_tarefa(alvo, bloco);
 
     /* (issue 20) mutex.synchronize do ... end */
     if (strcmp(nome, "synchronize") == 0 && !args)
@@ -1658,6 +1675,7 @@ char *gerar_require(const char *biblioteca) {
     for (const char *p = biblioteca; *p; p++)
         if (isalnum((unsigned char)*p) || *p == '/' || *p == '_' || *p == '.' || *p == '-') *w++ = *p;
     *w = '\0';
+    if (strcmp(nome, "async") == 0) usou_async = 1;   /* issue 21 */
     char *r = formatar("/* require %s */\n", nome);
     free(nome);
     return r;
@@ -2298,10 +2316,53 @@ char *gerar_synchronize(const char *alvo, const char *bloco) {
     return r;
 }
 
-/* Issue 21 */
-char *gerar_async(void) { return NULL; }
-char *gerar_tarefa(void) { return NULL; }
-char *gerar_wait(void) { return NULL; }
+/* ---- Issue 21: Async ----
+ *
+ *   Async do |parent| ... end        ->  (await rbAsync(async (parent) => { ... }))
+ *   parent.async do |tarefa| ... end ->  rbChamar(parent, 'async', async (tarefa) => { ... })
+ *   parent.sleep(0.1)                ->  (await rbChamar(parent, 'sleep', 0.1))
+ *   tarefa.wait                      ->  (await rbChamar(tarefa, 'wait'))
+ *   tarefas.map(&:wait)              ->  (await Promise.all(rbChamar(tarefas, 'map', ...)))
+ *   3.times do |i| ... end           ->  rbChamar(3, 'times', (i) => { ... })   (rbVezes)
+ *
+ * A tarefa é do runtime (RbTarefa), sobre async/await: o Async espera todas as
+ * tarefas filhas terminarem, como o do Ruby, então ele leva await. Só vale depois
+ * de require "async" (usou_async). Mesmo limite das issues 18 a 20: o await só
+ * vale no nível principal, dentro de um def, de uma lambda ou do bloco de uma
+ * tarefa; tarefa.wait ou sleep dentro de each ou times gera JS inválido (o
+ * parent.async dentro deles não: o await fica no bloco da tarefa). */
+
+/* Async do |parent| ... end (bloco já gerado). O bloco sempre vira async. */
+char *gerar_async(const char *bloco) {
+    char *fn = funcao_async(bloco);
+    char *r = formatar("(await rbAsync(%s))", fn);
+    free(fn);
+    return r;
+}
+
+/* alvo.async do |tarefa| ... end: tarefa filha, que começa na hora. O bloco vira
+ * async se espera alguma coisa. */
+char *gerar_tarefa(const char *alvo, const char *bloco) {
+    char *fn = strstr(bloco, "await ") ? funcao_async(bloco) : strdup(bloco);
+    char *r = formatar("rbChamar(%s, 'async', %s)", alvo, fn);
+    free(fn);
+    return r;
+}
+
+/* tarefa.wait, ou tarefas.map(&:wait) quando lista é 1: espera o resultado.
+ * (tarefas.each(&:wait) sai igual ao map: o valor dele quase nunca é usado.) */
+char *gerar_wait(const char *alvo, int lista) {
+    if (lista)
+        return formatar("(await Promise.all(rbChamar(%s, 'map', rbBlocoSimbolo(rbSimbolo('wait')))))", alvo);
+    return formatar("(await rbChamar(%s, 'wait'))", alvo);
+}
+
+/* Constante com bloco: Async do |parent| ... end. Qualquer outra constante
+ * seguida de bloco é chamada de função comum. */
+char *gerar_constante_com_bloco(const char *nome, const char *bloco) {
+    if (strcmp(nome, "Async") == 0) return gerar_async(bloco);
+    return gerar_chamada_funcao_bloco(nome, NULL, bloco);
+}
 
 /* Issue 22 */
 char *gerar_ractor(void) { return NULL; }
@@ -2949,6 +3010,11 @@ chamada_funcao
         { $$ = gerar_chamada_funcao_bloco($1, NULL, $4);
           free($1); free($4); }
 
+    /* issue 21: Async do |parent| ... end */
+    | CONSTANTE bloco
+        { $$ = gerar_constante_com_bloco($1, $2);
+          free($1); free($2); }
+
     | IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR bloco
         { $$ = gerar_chamada_funcao_bloco($1, $3, $5);
           free($1); free($3); free($5); }
@@ -3356,7 +3422,10 @@ constante_com_escopo
  * gerar_synchronize); a lambda e o bloco sem parâmetros também. */
 
 /* ---- Issue 21: Async ----
- * regras: reutiliza chamada e bloco */
+ * Reutiliza chamada e bloco: Async do ... end é só uma constante seguida de bloco
+ * (CONSTANTE bloco, em chamada_funcao); parent.async, parent.sleep e wait são
+ * chamadas de método comuns (gerar_chamada_bloco e gerar_chamada_metodo chamam
+ * gerar_tarefa e gerar_wait). */
 
 /* ---- Issue 22: Ractors ----
  * regras: reutiliza chamada e bloco */
