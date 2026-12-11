@@ -111,6 +111,7 @@ t('ancestors', () => { class MeuErro extends rt.StandardError {} assert.deepStri
   // issues 19 a 22
   await t('thread/sleep', async () => { const t0 = rt.rbRelogio(); const ths = [0.05, 0.05].map((d) => new rt.RbThread(async () => { await rt.rbSleep(d); return d; })); const v = await Promise.all(ths.map((x) => x.value())); assert.deepStrictEqual(v, [0.05, 0.05]); assert(rt.rbRelogio() - t0 < 0.09); });
   await t('mutex serializa', async () => { const m = new rt.RbMutex(); let c = 0; await Promise.all([1, 2, 3].map(() => m.synchronize(async () => { const v = c; await rt.rbSleep(0.005); c = v + 1; }))); assert.strictEqual(c, 3); });
+  await t('mutex devolve o valor do bloco (nil se não há)', async () => { const m = new rt.RbMutex(); assert.strictEqual(await m.synchronize(() => 7), 7); assert.strictEqual(await m.synchronize(() => {}), null); await assert.rejects(() => m.synchronize(() => { throw new Error('x'); }), /x/); assert.strictEqual(await m.synchronize(() => 1), 1); });
   await t('async/tarefas', async () => { const ordem = []; await rt.rbAsync(async (p) => { p.async(async (t) => { await t.sleep(0.04); ordem.push('lenta'); }); const r = p.async(async (t) => { await t.sleep(0.01); ordem.push('rapida'); return 7; }); assert.strictEqual(await r.wait(), 7); }); assert.deepStrictEqual(ordem, ['rapida', 'lenta']); });
   await t('ractor', async () => assert.strictEqual(await new rt.RbRactor((a) => a * 2, 4).value(), 8));
   await t('times', () => assert.deepStrictEqual(rt.rbVezes(3, (i) => i), [0, 1, 2]));
