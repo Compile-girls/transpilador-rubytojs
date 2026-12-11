@@ -625,6 +625,7 @@ Object.assign(rbMetodos, { message: (e) => e.message, ancestors: rbAncestrais })
 // assíncronos, então o gerador emite await nos dois.
 class RbFiber {
   constructor(fn) { this.fn = fn; this.estado = 'novo'; }
+  'alive?'() { return this.estado !== 'morto'; } // fiber.alive?
   async resume(...args) {
     if (this.estado === 'morto') throw new FiberError('dead fiber called');
     const anterior = RbFiber.atual;
@@ -654,6 +655,19 @@ class RbFiber {
   }
 }
 RbFiber.atual = null;
+
+// loop do ... end: repete até um break, que chega como throw rbBreak.
+// rbLoopAsync é a versão para o bloco que espera (fiber.resume dentro do loop).
+function rbLoop(fn) {
+  for (;;) {
+    try { fn(); } catch (sinal) { if (sinal === rbBreak) return null; throw sinal; }
+  }
+}
+async function rbLoopAsync(fn) {
+  for (;;) {
+    try { await fn(); } catch (sinal) { if (sinal === rbBreak) return null; throw sinal; }
+  }
+}
 
 // ---- Issue 19: Threads ----
 // Thread começa a rodar na criação; value() espera o resultado.
@@ -737,5 +751,5 @@ module.exports = {
   // issue 16
   rbAncestrais,
   // issues 18 a 23
-  RbFiber, RbThread, rbSleep, rbRelogio, RbMutex, RbTarefa, rbAsync, rbVezes, RbRactor, rbStdin,
+  RbFiber, rbLoop, rbLoopAsync, RbThread, rbSleep, rbRelogio, RbMutex, RbTarefa, rbAsync, rbVezes, RbRactor, rbStdin,
 };

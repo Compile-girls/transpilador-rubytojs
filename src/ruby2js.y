@@ -1010,6 +1010,9 @@ static int classe_sem_new_do_js(const char *alvo) {
 char *gerar_lambda(const char *funcao);
 char *gerar_proc(const char *funcao);
 char *gerar_chamada_callback(const char *callback, const char *args);   /* issue 17 */
+char *gerar_fiber(const char *bloco);                                   /* issue 18 */
+char *gerar_fiber_yield(const char *args);
+char *gerar_loop(const char *bloco);
 
 /* (adiantado pela issue 5, para .class e .inspect) alvo.nome(args)
  * Chamada em objeto é sempre chamada de método, com ou sem parênteses:
@@ -1024,6 +1027,9 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
      * classes do JS com o mesmo sentido: ficam como chamada de método comum. */
     if (strcmp(nome, "new") == 0 && !classe_sem_new_do_js(alvo))
         return gerar_new(alvo, args);
+    /* (issue 18) fiber.resume(v): o resume do RbFiber é async */
+    if (strcmp(nome, "resume") == 0)
+        return formatar("(await rbChamar(%s, 'resume'%s%s))", alvo, args ? ", " : "", args ? args : "");
     /* (issue 12 e 17) callback.call(v) -> callback(v): lambda e proc já são funções
      * do JS. Só quando o alvo é um nome simples; em qualquer outra expressão
      * (@callback.call(v)) o rbChamar resolve: rbMetodos.call chama a função e um
@@ -1050,6 +1056,10 @@ char *gerar_chamada_bloco(
     /* (issue 12) Proc.new do |v| ... end */
     if (strcmp(alvo, "Proc") == 0 && strcmp(nome, "new") == 0)
         return gerar_proc(bloco);
+
+    /* (issue 18) Fiber.new do |v| ... end */
+    if (strcmp(alvo, "Fiber") == 0 && strcmp(nome, "new") == 0)
+        return gerar_fiber(bloco);
 
     if (strcmp(alvo, "Hash") == 0 && strcmp(nome, "new") == 0)
         return formatar("rbHashComPadrao(%s)", bloco);
@@ -1442,6 +1452,7 @@ char *gerar_chamada_funcao_bloco(const char *nome, const char *args, const char 
     if (!lista_tem(metodos_definidos, n_metodos_definidos, nome)) {
         if (strcmp(nome, "lambda") == 0) return gerar_lambda(bloco);
         if (strcmp(nome, "proc") == 0)   return gerar_proc(bloco);
+        if (strcmp(nome, "loop") == 0 && !args) return gerar_loop(bloco);   /* issue 18 */
     }
     char *com_bloco = formatar("%s%s%s", args ? args : "", args ? ", " : "", bloco);
     char *r = chamada_de_funcao(nome, com_bloco);
@@ -2083,10 +2094,47 @@ Trecho *gerar_raise(const char *args) {
     return trecho_expressao(chamada);
 }
 
-/* Issue 18 */
-char *gerar_fiber(void) { return NULL; }
-char *gerar_fiber_yield(void) { return NULL; }
-char *gerar_loop(void) { return NULL; }
+/* ---- Issue 18: Fibers ----
+ *
+ *   Fiber.new do |id| ... end   ->  new RbFiber(async (id) => { ... })
+ *   Fiber.yield x               ->  (await RbFiber.yield(x))
+ *   fiber.resume(v)             ->  (await rbChamar(fiber, 'resume', v))
+ *   loop do ... end             ->  rbLoop(() => { ... })
+ *                                   (await rbLoopAsync(async () => { ... }))  se o bloco usa await
+ *
+ * O Fiber é do runtime (RbFiber) e roda sobre async/await: o corpo do Fiber é uma
+ * função async, e resume e Fiber.yield esperam (await). O await só vale no nível
+ * principal do programa, dentro do bloco do Fiber e dentro de um loop do: um
+ * resume ou Fiber.yield dentro de def, each, times... gera JS inválido. */
+
+/* o bloco já gerado é uma função de seta: (x) => { } vira async (x) => { } */
+static char *funcao_async(const char *bloco) {
+    return juntar("async ", bloco);
+}
+
+/* Fiber.new do |a| ... end (bloco já gerado) */
+char *gerar_fiber(const char *bloco) {
+    char *corpo = funcao_async(bloco);
+    char *r = formatar("new RbFiber(%s)", corpo);
+    free(corpo);
+    return r;
+}
+
+/* Fiber.yield, Fiber.yield x: devolve o valor do próximo resume (args NULL = nenhum) */
+char *gerar_fiber_yield(const char *args) {
+    return formatar("(await RbFiber.yield(%s))", args ? args : "");
+}
+
+/* loop do ... end (bloco já gerado): repete até um break. O break do bloco é um
+ * throw que o rbLoop captura. Se o bloco espera (fiber.resume), a função vira async
+ * e o próprio loop é esperado. */
+char *gerar_loop(const char *bloco) {
+    if (!strstr(bloco, "await ")) return formatar("rbLoop(%s)", bloco);
+    char *corpo = funcao_async(bloco);
+    char *r = formatar("(await rbLoopAsync(%s))", corpo);
+    free(corpo);
+    return r;
+}
 
 /* Issue 19 */
 char *gerar_thread(void) { return NULL; }
@@ -2161,6 +2209,9 @@ char *gerar_var_classe(void) { return NULL; }
 
 /* Issue 12: Blocos, lambdas e procs */
 %token SETA E_COMERCIAL YIELD REQUIRE
+
+/* Issue 18: Fibers (o léxico devolve "Fiber.yield" inteiro) */
+%token FIBER_YIELD
 
 /* Issue 13: Classes e objetos */
 %token <str> VAR_INSTANCIA
@@ -2425,6 +2476,14 @@ primario  : NUMERO_INTEIRO
           | YIELD ABRE_PAR argumentos FECHA_PAR
               { $$ = gerar_yield($3); free($3); }
           | chamada_super      /* issue 16 */
+          /* issue 18: Fiber.yield, Fiber.yield() e Fiber.yield(x), como o yield. Com
+           * argumento sem parênteses (Fiber.yield x) é a chamada_sem_parenteses. */
+          | FIBER_YIELD %prec YIELD_SOZINHO
+              { $$ = gerar_fiber_yield(NULL); }
+          | FIBER_YIELD ABRE_PAR FECHA_PAR
+              { $$ = gerar_fiber_yield(NULL); }
+          | FIBER_YIELD ABRE_PAR argumentos FECHA_PAR
+              { $$ = gerar_fiber_yield($3); free($3); }
           ;
 
 /* ---- Issue 4: Variáveis e atribuições ----
@@ -2868,6 +2927,9 @@ chamada_sem_parenteses
     /* issue 16: super "msg" e super a, b */
     | SUPER argumentos
         { $$ = gerar_super($2); free($2); }
+    /* issue 18: Fiber.yield "x" e status = Fiber.yield valor */
+    | FIBER_YIELD argumentos
+        { $$ = gerar_fiber_yield($2); free($2); }
     /* issue 12: executar(3) { |x| ... } e executar(3) do ... end no começo de uma
      * instrução. Como em puts (1 + 2) * 3, o (3) é lido como agrupamento e vira o
      * argumento; o bloco vem depois dele. */
@@ -3115,7 +3177,11 @@ parametro_bloco_nomeado
     ;
 
 /* ---- Issue 18: Fibers ----
- * regras: reutiliza chamada e bloco */
+ * Sem regra própria: Fiber.new do ... end, fiber.resume e loop do ... end são
+ * chamada e bloco comuns (gerar_chamada_bloco, gerar_chamada_metodo e
+ * gerar_chamada_funcao_bloco chamam gerar_fiber, o await do resume e gerar_loop).
+ * A única exceção é o Fiber.yield: ele precisa do token FIBER_YIELD (léxico) para
+ * aceitar argumento sem parênteses, como o yield (primario e chamada_sem_parenteses). */
 
 /* ---- Issue 19: Threads ----
  * regras: constante_com_escopo */
