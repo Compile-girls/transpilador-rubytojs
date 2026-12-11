@@ -1761,10 +1761,31 @@ char *gerar_new(const char *classe, const char *args) {
     return formatar("new %s(%s)", classe, args ? args : "");
 }
 
-/* Issue 14 */
-char *gerar_heranca(void) { return NULL; }
-char *gerar_operador(void) { return NULL; }
-char *nome_operador(void) { return NULL; }
+/* ---- Issue 14: Herança e sobrecarga ---- */
+
+/* Recebe o nome da classe pai e devolve uma cópia. */
+char *gerar_heranca(const char *base) {
+    return base ? strdup(base) : NULL;
+}
+
+/* Converte o símbolo do operador para o nome usado no JavaScript. */
+char *nome_operador(const char *nome) {
+    if (strcmp(nome, "+") == 0)
+        return strdup("op_mais");
+
+    if (strcmp(nome, "-") == 0)
+        return strdup("op_menos");
+
+    if (strcmp(nome, "==") == 0)
+        return strdup("op_igual");
+
+    return strdup(nome);
+}
+
+/* Prepara o nome do método que será gerado para o operador. */
+char *gerar_operador(const char *nome) {
+    return nome_operador(nome);
+}
 
 /* Issue 15 */
 char *gerar_tratamento(void) { return NULL; }
@@ -1921,6 +1942,7 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> definicao_metodo cabecalho_metodo parametros parametro chamada_sem_parenteses
 %type <str> lambda parametros_lambda nomes_lambda argumento_bloco requisicao   /* issue 12 */
 %type <str> classe corpo_classe membro_classe metodo_classe lista_simbolos   /* issue 13 */
+%type <str> heranca nome_metodo   /* issue 14 */
 %type <trecho> corpo_lambda   /* issue 12 */
 %type <trecho> retorno
 %type <trecho> instrucao modificador condicional senao senao_final
@@ -2480,18 +2502,20 @@ chamada_encadeada
  * antes dos parâmetros, que já podem aparecer em valores padrão. A quebra de
  * linha depois do cabeçalho faz parte da regra (assim "def nome" e "def nome(a)"
  * não se confundem com uma instrução que começa em "("). */
+
 definicao_metodo
-    : DEF IDENTIFICADOR
+    : DEF nome_metodo
         { iniciar_metodo($2); }
       cabecalho_metodo FIMDELINHA corpo END
         { $$ = gerar_metodo($6); free($2); }
-    /* issue 13: def self.nome ... end (método de classe; o léxico devolve SELF) */
+
+    /* Métodos de classe: def self.nome */
     | DEF SELF PONTO IDENTIFICADOR
         { iniciar_metodo_classe($4); }
       cabecalho_metodo FIMDELINHA corpo END
         { $$ = gerar_metodo($8); free($4); }
     ;
-
+    
 cabecalho_metodo
     : /* vazio */
         { $$ = NULL; }
@@ -2618,11 +2642,25 @@ classe : cabecalho_classe corpo_classe END
 
 /* class Conta, class Poupanca < Conta e class Erro < StandardError; end
  * (o ; é um FIMDELINHA no léxico) */
-cabecalho_classe : CLASS CONSTANTE FIMDELINHA
-                     { iniciar_classe($2, NULL); free($2); }
-                 | CLASS CONSTANTE MENOR CONSTANTE FIMDELINHA
-                     { iniciar_classe($2, $4); free($2); free($4); }
-                 ;
+cabecalho_classe
+    : CLASS CONSTANTE heranca FIMDELINHA
+        {
+            iniciar_classe($2, $3);
+            free($2);
+            free($3);
+        }
+    ;
+
+heranca
+    : /* sem herança */
+        { $$ = NULL; }
+
+    | MENOR CONSTANTE
+        {
+            $$ = gerar_heranca($2);
+            free($2);
+        }
+    ;
 
 corpo_classe : /* vazio */
                  { $$ = strdup(""); }
@@ -2655,6 +2693,20 @@ lista_simbolos : SIMBOLO
 
 /* ---- Issue 14: Herança e sobrecarga ----
  * regras: heranca, nome_metodo */
+nome_metodo
+    : IDENTIFICADOR
+        { $$ = $1; }
+
+    | MAIS
+        { $$ = gerar_operador("+"); }
+
+    | MENOS
+        { $$ = gerar_operador("-"); }
+
+    | IGUAL_IGUAL
+        { $$ = gerar_operador("=="); }
+    ;
+
 
 /* ---- Issue 15: Tratamento de exceções ----
  * regras: tratamento, resgates, resgate, garantia, lancamento */
