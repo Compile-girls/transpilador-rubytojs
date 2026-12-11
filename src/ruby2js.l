@@ -374,13 +374,14 @@ ESPACO      [ \t]
 <INITIAL,INTERP>"["      { aninhamento++; DEVOLVE(ABRE_COL); }
 <INITIAL,INTERP>"]"      { if (aninhamento > 0) aninhamento--; DEVOLVE(FECHA_COL); }
 
-  /* { depois de um valor (x.each {, foo() {) abre um BLOCO; em qualquer outro
+  /* { depois de um valor (x.each {, foo() {) ou de -> abre um BLOCO; em qualquer outro
    * lugar (= , ( [ << e começo de comando) abre um HASH. Os dois usam o mesmo
    * token; a gramática sabe qual é pela posição. Só o bloco entra em
    * chaves_abertas: dentro dele a quebra de linha ainda termina o comando, e
    * dentro do hash não (hash multilinha). */
 <INITIAL,INTERP>"{" {
-                 int bloco = termina_valor(ultimo);
+                 /* (issue 12) depois de -> (-> { x }) também é bloco, e não hash */
+                 int bloco = termina_valor(ultimo) || ultimo == SETA;
                  if (topo_chaves < MAX_CHAVES) pilha_chaves[topo_chaves++] = (char)bloco;
                  aninhamento++;
                  if (bloco) chaves_abertas++;
@@ -444,6 +445,19 @@ ESPACO      [ \t]
 
   /* ---- Issue 12: Blocos, lambdas e procs ----
    * tokens: SETA, E_COMERCIAL, YIELD, REQUIRE */
+
+  /* ->(x) { ... }: o -> vence o - por ser mais longo (e o -= nunca casa aqui) */
+<INITIAL,INTERP>"->"     { DEVOLVE(SETA); }
+
+  /* &:strip, &bloco, &method(:pagar). O && (issue 6) vence por ser mais longo,
+   * então o & sozinho só chega aqui antes de um argumento: map(&:strip) */
+<INITIAL,INTERP>"&"      { DEVOLVE(E_COMERCIAL); }
+
+  /* yield e require são palavras reservadas. Depois de um ponto (Fiber.yield) o
+   * estado METODO não enxerga estas regras e o nome sai como IDENTIFICADOR. Num
+   * nome mais longo (yielded) o casamento mais longo da regra de IDENTIFICADOR vence. */
+<INITIAL,INTERP>"yield"   { DEVOLVE(YIELD); }
+<INITIAL,INTERP>"require" { DEVOLVE(REQUIRE); }
 
   /* ---- Issue 13: Classes e objetos ----
    * tokens: CLASS, SELF, VAR_INSTANCIA */
