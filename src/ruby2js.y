@@ -1009,6 +1009,7 @@ static int classe_sem_new_do_js(const char *alvo) {
  * lambda/proc. Definidas na seção da issue 12. */
 char *gerar_lambda(const char *funcao);
 char *gerar_proc(const char *funcao);
+char *gerar_chamada_callback(const char *callback, const char *args);   /* issue 17 */
 
 /* (adiantado pela issue 5, para .class e .inspect) alvo.nome(args)
  * Chamada em objeto é sempre chamada de método, com ou sem parênteses:
@@ -1023,11 +1024,12 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
      * classes do JS com o mesmo sentido: ficam como chamada de método comum. */
     if (strcmp(nome, "new") == 0 && !classe_sem_new_do_js(alvo))
         return gerar_new(alvo, args);
-    /* (issue 12) regra.call(v) -> regra(v): lambda e proc já são funções do JS.
-     * Só quando o alvo é um nome simples; em qualquer outra expressão o rbChamar
-     * resolve (rbMetodos.call chama a função; objeto com método call também vale). */
+    /* (issue 12 e 17) callback.call(v) -> callback(v): lambda e proc já são funções
+     * do JS. Só quando o alvo é um nome simples; em qualquer outra expressão
+     * (@callback.call(v)) o rbChamar resolve: rbMetodos.call chama a função e um
+     * objeto com método call também vale. */
     if (strcmp(nome, "call") == 0 && eh_nome_simples(alvo))
-        return formatar("%s(%s)", alvo, args ? args : "");
+        return gerar_chamada_callback(alvo, args);
     if (args) return formatar("rbChamar(%s, '%s', %s)", alvo, nome, args);
     return formatar("rbChamar(%s, '%s')", alvo, nome);
 }
@@ -1212,6 +1214,14 @@ void gerar_parametro(int tipo, const char *nome, const char *padrao) {
     }
     declarar_variavel(nome);              /* o parâmetro existe dentro do método */
     free(js);
+}
+
+/* (issue 17) def registrar(evento, &callback): o callback é um parâmetro como os
+ * outros, mas fica no fim da assinatura (gerar_metodo) porque o chamador passa o
+ * bloco (do ... end, { }) ou o proc (&meu_proc) como ÚLTIMO argumento. Dentro do
+ * método ele é uma variável: callback.call(x) e "unless callback" funcionam. */
+void gerar_parametro_bloco(const char *nome) {
+    gerar_parametro(PARAM_BLOCO, nome, NULL);
 }
 
 /* "a", "b" -> "'a', 'b'" (lista de nomes de argumentos nomeados, em JS) */
@@ -1496,6 +1506,12 @@ static Metodo *metodo_com_bloco(void) {
     return m;
 }
 
+/* (issue 17) chama um callback, que no JS é uma função: callback.call(x) e
+ * yield x viram callback(x). É o único lugar que monta essa chamada. */
+char *gerar_chamada_callback(const char *callback, const char *args) {
+    return formatar("%s(%s)", callback, args ? args : "");
+}
+
 /* yield, yield x, yield(x, y)  ->  rb$bloco(x, y). Devolve o valor do bloco. */
 char *gerar_yield(const char *args) {
     Metodo *m = metodo_com_bloco();
@@ -1503,7 +1519,7 @@ char *gerar_yield(const char *args) {
         fprintf(stderr, "erro na linha %d: yield fora de um método\n", yylineno);
         exit(1);
     }
-    return formatar("%s(%s)", m->nome_bloco, args ? args : "");
+    return gerar_chamada_callback(m->nome_bloco, args);
 }
 
 /* block_given? -> o bloco foi passado? Fora de um def o Ruby responde false. */
@@ -2067,10 +2083,6 @@ Trecho *gerar_raise(const char *args) {
     return trecho_expressao(chamada);
 }
 
-/* Issue 17 */
-char *gerar_parametro_bloco(void) { return NULL; }
-char *gerar_chamada_callback(void) { return NULL; }
-
 /* Issue 18 */
 char *gerar_fiber(void) { return NULL; }
 char *gerar_fiber_yield(void) { return NULL; }
@@ -2212,6 +2224,7 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> definicao_metodo cabecalho_metodo parametros parametro chamada_sem_parenteses
 %type <str> lambda parametros_lambda nomes_lambda argumento_bloco requisicao   /* issue 12 */
 %type <str> classe corpo_classe membro_classe metodo_classe lista_simbolos   /* issue 13 */
+%type <str> parametro_bloco_nomeado                                          /* issue 17 */
 %type <str> chamada_super                                                    /* issue 16 */
 %type <str> heranca nome_metodo   /* issue 14 */
 %type <trecho> corpo_lambda   /* issue 12 */
@@ -2830,9 +2843,8 @@ parametro : IDENTIFICADOR
               { gerar_parametro(PARAM_KW_PADRAO, $1, $2); free($1); free($2); $$ = NULL; }
           | ELEVADO IDENTIFICADOR
               { gerar_parametro(PARAM_KWSPLAT, $2, NULL); free($2); $$ = NULL; }
-          /* issue 12: def executar(&bloco) */
-          | E_COMERCIAL IDENTIFICADOR
-              { gerar_parametro(PARAM_BLOCO, $2, NULL); free($2); $$ = NULL; }
+          /* issue 12 e 17: def executar(&bloco) */
+          | parametro_bloco_nomeado
           ;
 
 /* return, return x e return x, y (devolve um vetor) */
@@ -3091,7 +3103,16 @@ chamada_super
     ;
 
 /* ---- Issue 17: Eventos e callbacks ----
- * regras: parametro_bloco_nomeado */
+ * regras: parametro_bloco_nomeado
+ * O resto já existe desde a issue 12: &callback na chamada (argumento_bloco),
+ * bloco depois da chamada com parênteses (chamada_encadeada) e -> (x) do ... end
+ * (lambda). Aqui ficam só o parâmetro &callback do def e a chamada do callback
+ * (gerar_chamada_callback). */
+
+parametro_bloco_nomeado
+    : E_COMERCIAL IDENTIFICADOR
+        { gerar_parametro_bloco($2); free($2); $$ = NULL; }
+    ;
 
 /* ---- Issue 18: Fibers ----
  * regras: reutiliza chamada e bloco */
