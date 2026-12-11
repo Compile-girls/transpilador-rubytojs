@@ -690,7 +690,7 @@ class RbMutex {
     let liberar;
     this._fila = new Promise((r) => { liberar = r; });
     await anterior;
-    try { return await fn(); } finally { liberar(); }
+    try { const v = await fn(); return v === undefined ? null : v; } finally { liberar(); }
   }
 }
 

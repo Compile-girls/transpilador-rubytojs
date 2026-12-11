@@ -330,6 +330,25 @@ char *gerar_variavel(const char *nome) {
     return constante ? constante : nome_js(nome);
 }
 
+/* (issue 20) lambdas que esperam (sleep, mutex.synchronize...) viram async no JS,
+ * e as chamadas a elas (nome.call) levam await. Guarda o nome da variável que
+ * recebeu uma lambda async; se o mesmo nome passa a guardar outra coisa, deixa
+ * de esperar. */
+static char **lambdas_async = NULL;
+static int n_lambdas_async = 0;
+
+static int lambda_async(const char *nome) {
+    return lista_tem(lambdas_async, n_lambdas_async, nome);
+}
+
+static void marcar_lambda_async(const char *nome, const char *expr) {
+    int espera = strncmp(expr, "async (", 7) == 0;
+    if (espera && !lambda_async(nome)) lista_add(&lambdas_async, &n_lambdas_async, nome);
+    if (!espera)
+        for (int i = 0; i < n_lambdas_async; i++)
+            if (strcmp(lambdas_async[i], nome) == 0) lambdas_async[i][0] = '\0';
+}
+
 /* nome = expr
  *   1ª vez: let nome = expr   (CONSTANTE vira const nome = expr)
  *   depois: nome = expr
@@ -344,6 +363,7 @@ char *gerar_atribuicao(const char *nome, const char *expr) {
     }
     char *js = nome_js(nome);
     char *r;
+    marcar_lambda_async(js, expr);   /* issue 20 */
     if (variavel_declarada(nome)) {
         r = formatar("%s = %s", js, expr);
     } else {
@@ -1037,6 +1057,9 @@ char *gerar_value(const char *alvo, int lista);
 char *gerar_sleep(const char *args);
 char *gerar_escopo_constante(const char *escopo, const char *nome);
 char *marcar_funcao_async(const char *nome, const char *corpo);
+static char *funcao_async(const char *bloco);                            /* issue 20 */
+char *gerar_mutex(void);
+char *gerar_synchronize(const char *alvo, const char *bloco);
 
 /* (adiantado pela issue 5, para .class e .inspect) alvo.nome(args)
  * Chamada em objeto é sempre chamada de método, com ou sem parênteses:
@@ -1047,6 +1070,9 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
     /* (issue 9) Hash.new e Hash.new(0): hash vazio, com valor padrão se houver */
     if (strcmp(alvo, "Hash") == 0 && strcmp(nome, "new") == 0)
         return formatar("new RbHash(%s)", args ? args : "");
+    /* (issue 20) Mutex.new */
+    if (strcmp(alvo, "Mutex") == 0 && strcmp(nome, "new") == 0)
+        return gerar_mutex();
     /* (issue 13) Classe.new(a) -> new Classe(a). Array.new, String.new... não são
      * classes do JS com o mesmo sentido: ficam como chamada de método comum. */
     if (strcmp(nome, "new") == 0 && !classe_sem_new_do_js(alvo))
@@ -1095,6 +1121,10 @@ char *gerar_chamada_bloco(
     /* (issue 19) Thread.new(a) do |x| ... end */
     if (strcmp(alvo, "Thread") == 0 && strcmp(nome, "new") == 0)
         return gerar_thread(args, bloco);
+
+    /* (issue 20) mutex.synchronize do ... end */
+    if (strcmp(nome, "synchronize") == 0 && !args)
+        return gerar_synchronize(alvo, bloco);
 
     if (strcmp(alvo, "Hash") == 0 && strcmp(nome, "new") == 0)
         return formatar("rbHashComPadrao(%s)", bloco);
@@ -1546,7 +1576,8 @@ Trecho *trecho_fluxo(char *comando) {
  * função de seta, que mantém o this de fora como a lambda mantém o self; então
  * a lambda é o próprio bloco (funcao = bloco já gerado). */
 char *gerar_lambda(const char *funcao) {
-    return strdup(funcao);
+    /* (issue 20) uma lambda com sleep ou synchronize dentro espera: vira async */
+    return strstr(funcao, "await ") ? funcao_async(funcao) : strdup(funcao);
 }
 
 /* Proc.new { |v| } e proc { |v| }: no JS não há diferença para tratar, como a
@@ -1567,7 +1598,8 @@ static Metodo *metodo_com_bloco(void) {
 /* (issue 17) chama um callback, que no JS é uma função: callback.call(x) e
  * yield x viram callback(x). É o único lugar que monta essa chamada. */
 char *gerar_chamada_callback(const char *callback, const char *args) {
-    return formatar("%s(%s)", callback, args ? args : "");
+    char *r = formatar("%s(%s)", callback, args ? args : "");
+    return lambda_async(callback) ? esperar(r) : r;   /* (issue 20) lambda async */
 }
 
 /* yield, yield x, yield(x, y)  ->  rb$bloco(x, y). Devolve o valor do bloco. */
@@ -2239,9 +2271,32 @@ char *marcar_funcao_async(const char *nome, const char *corpo) {
     return strdup("async ");
 }
 
-/* Issue 20 */
-char *gerar_mutex(void) { return NULL; }
-char *gerar_synchronize(void) { return NULL; }
+/* ---- Issue 20: Mutex ----
+ *
+ *   Mutex.new                          ->  new RbMutex()
+ *   mutex.synchronize do ... end       ->  (await rbChamar(mutex, 'synchronize', async () => { ... }))
+ *   lambda do ... sleep ... end        ->  async () => { ... }   (gerar_lambda)
+ *   tentar.call                        ->  (await tentar())      (lambda_async)
+ *
+ * O Mutex é do runtime (RbMutex): quem chega depois espera numa fila, então o
+ * synchronize é async e sempre leva await. O bloco dele vira async se espera
+ * alguma coisa. Bloco sem parâmetros é bloco comum: sai () => { ... }.
+ * Mesmo limite da issue 19: o await só vale no nível principal, dentro de um
+ * def, de uma lambda ou do bloco de um Thread; synchronize dentro de each ou
+ * times gera JS inválido. */
+
+char *gerar_mutex(void) {
+    return strdup("new RbMutex()");
+}
+
+/* alvo.synchronize { ... } (bloco já gerado). Vai por rbChamar porque o alvo
+ * pode ser qualquer objeto com um método synchronize. */
+char *gerar_synchronize(const char *alvo, const char *bloco) {
+    char *fn = strstr(bloco, "await ") ? funcao_async(bloco) : strdup(bloco);
+    char *r = formatar("(await rbChamar(%s, 'synchronize', %s))", alvo, fn);
+    free(fn);
+    return r;
+}
 
 /* Issue 21 */
 char *gerar_async(void) { return NULL; }
@@ -3296,7 +3351,9 @@ constante_com_escopo
     ;
 
 /* ---- Issue 20: Mutex ----
- * regras: reutiliza chamada e bloco */
+ * Sem regra nova: Mutex.new e mutex.synchronize do ... end são chamada e bloco
+ * comuns (gerar_chamada_metodo e gerar_chamada_bloco chamam gerar_mutex e
+ * gerar_synchronize); a lambda e o bloco sem parâmetros também. */
 
 /* ---- Issue 21: Async ----
  * regras: reutiliza chamada e bloco */
