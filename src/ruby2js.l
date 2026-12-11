@@ -491,7 +491,11 @@ ESPACO      [ \t]
 <INITIAL,INTERP>"raise"  { DEVOLVE(RAISE); }
 
   /* ---- Issue 16: Exceções personalizadas ----
-   * tokens: SUPER */
+   * tokens: SUPER
+   * Palavra reservada como yield. Depois de um ponto (obj.super) o estado METODO
+   * não enxerga esta regra e o nome sai como IDENTIFICADOR; num nome mais longo
+   * (superclasse) o casamento mais longo da regra de IDENTIFICADOR vence. */
+<INITIAL,INTERP>"super"  { DEVOLVE(SUPER); }
 
   /* ---- Issue 19: Threads ----
    * tokens: DOIS_PONTOS_DUPLO */

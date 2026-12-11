@@ -1,0 +1,11 @@
+O livro 'Dom Casmurro' não está disponível.
+Dom Casmurro
+Saldo insuficiente: 10
+Saldo insuficiente: 0
+algo deu errado
+outra mensagem
+ErroDeNegocio
+falha
+[LivroIndisponivel, ErroDeNegocio, StandardError]
+Olá, Ana!
+Capturado: O livro 'Grande Sertão' não está disponível.
