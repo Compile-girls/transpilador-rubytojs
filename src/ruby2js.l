@@ -508,6 +508,24 @@ ESPACO      [ \t]
    * Depois de um ponto (estado METODO) não há ternário possível, então ali
    * qualquer nome pode terminar em ? ou ! (lista.include?(x), lista.sort!). */
 
+
+  /* Issue 14: operadores usados como nomes de métodos */
+<METODO>"+" {
+    SAI_METODO();
+    DEVOLVE(MAIS);
+}
+
+<METODO>"-" {
+    SAI_METODO();
+    DEVOLVE(MENOS);
+}
+
+<METODO>"==" {
+    SAI_METODO();
+    DEVOLVE(IGUAL_IGUAL);
+}
+
+
 <METODO>{MINUSCULA}{IDENT_CHAR}*[?!]   { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
 
   /* (issue 11) par?(4) e salvar!(x): o ? ou ! colado no nome faz parte dele, como
