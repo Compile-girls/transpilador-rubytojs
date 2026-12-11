@@ -497,6 +497,13 @@ ESPACO      [ \t]
    * (superclasse) o casamento mais longo da regra de IDENTIFICADOR vence. */
 <INITIAL,INTERP>"super"  { DEVOLVE(SUPER); }
 
+  /* ---- Issue 18: Fibers ----
+   * tokens: FIBER_YIELD
+   * "Fiber.yield" vira um token só (o yield depois do ponto não é o YIELD do bloco).
+   * O que vem depois não pode ser letra, dígito, _ ? ou ! (Fiber.yielded é outro nome).
+   * Fiber.new e fiber.resume não precisam de token: são chamadas de método comuns. */
+<INITIAL,INTERP>"Fiber"[ \t]*"."[ \t]*"yield"/[^A-Za-z0-9_?!] { DEVOLVE(FIBER_YIELD); }
+
   /* ---- Issue 19: Threads ----
    * tokens: DOIS_PONTOS_DUPLO */
 
