@@ -637,7 +637,8 @@ char *fechar_instrucao(Trecho *t) {
 enum {
     CONTEXTO_LACO,
     CONTEXTO_BLOCO,
-    CONTEXTO_METODO   /* (issue 11) def: o return dentro de um bloco precisa saber até onde sobe */
+    CONTEXTO_METODO,  /* (issue 11) def: o return dentro de um bloco precisa saber até onde sobe */
+    CONTEXTO_LAMBDA   /* (issue 12) ->(x) { }: return, next e break saem só da lambda */
 };
 
 typedef struct {
@@ -772,6 +773,10 @@ char *gerar_break(void) {
         return strdup("break;");
     }
 
+    if (ctx->tipo == CONTEXTO_LAMBDA) {   /* (issue 12) break numa lambda encerra a lambda */
+        return strdup("return;");
+    }
+
     if (ctx->tipo == CONTEXTO_BLOCO) {
         return strdup("throw rbBreak;");
     }
@@ -786,7 +791,7 @@ char *gerar_next(void) {
         return strdup("continue;");
     }
 
-    if (ctx->tipo == CONTEXTO_BLOCO) {
+    if (ctx->tipo == CONTEXTO_BLOCO || ctx->tipo == CONTEXTO_LAMBDA) {
         return strdup("return;");
     }
 
@@ -901,6 +906,38 @@ char *gerar_intervalo(const char *inicio, const char *fim, int exclusivo) {
     return formatar("new RbRange(%s, %s%s)", inicio, fim, exclusivo ? ", true" : "");
 }
 
+/* (issue 12) o texto é só um nome de variável ou de função do JS (regra, pagar)? */
+static int eh_nome_simples(const char *t) {
+    if (!*t) return 0;
+    for (; *t; t++)
+        if (!isalnum((unsigned char)*t) && *t != '_' && *t != '$') return 0;
+    return 1;
+}
+
+/* (issue 12) "(x)" -> "x". No começo de uma instrução, nome(x) chega como o nome
+ * seguido do agrupamento (x) (veja o ARGUMENTO_UNICO lá em cima). Devolve texto
+ * novo; um texto como "(a) + (b)", que não é um único par, fica como está. */
+static char *tirar_parenteses(const char *t) {
+    size_t n = strlen(t);
+    if (n >= 2 && t[0] == '(' && t[n - 1] == ')') {
+        int prof = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (t[i] == '(') prof++;
+            else if (t[i] == ')' && --prof == 0 && i < n - 1) return strdup(t);
+        }
+        char *r = malloc(n - 1);
+        memcpy(r, t + 1, n - 2);
+        r[n - 2] = '\0';
+        return r;
+    }
+    return strdup(t);
+}
+
+/* (issue 12) proc e lambda: o bloco já gerado (function(...) { }) vira uma
+ * função de seta. Definidas na seção da issue 12. */
+char *gerar_lambda(const char *funcao);
+char *gerar_proc(const char *funcao);
+
 /* (adiantado pela issue 5, para .class e .inspect) alvo.nome(args)
  * Chamada em objeto é sempre chamada de método, com ou sem parênteses:
  *   obj.nome  e  obj.nome()  ->  rbChamar(obj, 'nome')
@@ -910,6 +947,11 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
     /* (issue 9) Hash.new e Hash.new(0): hash vazio, com valor padrão se houver */
     if (strcmp(alvo, "Hash") == 0 && strcmp(nome, "new") == 0)
         return formatar("new RbHash(%s)", args ? args : "");
+    /* (issue 12) regra.call(v) -> regra(v): lambda e proc já são funções do JS.
+     * Só quando o alvo é um nome simples; em qualquer outra expressão o rbChamar
+     * resolve (rbMetodos.call chama a função; objeto com método call também vale). */
+    if (strcmp(nome, "call") == 0 && eh_nome_simples(alvo))
+        return formatar("%s(%s)", alvo, args ? args : "");
     if (args) return formatar("rbChamar(%s, '%s', %s)", alvo, nome, args);
     return formatar("rbChamar(%s, '%s')", alvo, nome);
 }
@@ -926,6 +968,10 @@ char *gerar_chamada_bloco(
 ) {
     if (strcmp(nome, "each") == 0)
         return formatar("rbCada(%s, %s)", alvo, bloco);
+
+    /* (issue 12) Proc.new do |v| ... end */
+    if (strcmp(alvo, "Proc") == 0 && strcmp(nome, "new") == 0)
+        return gerar_proc(bloco);
 
     if (strcmp(alvo, "Hash") == 0 && strcmp(nome, "new") == 0)
         return formatar("rbHashComPadrao(%s)", bloco);
@@ -952,7 +998,8 @@ char *gerar_chamada_bloco(
  * variável (let moeda = rbKw(...)). */
 
 /* tipos de parâmetro (primeiro argumento de gerar_parametro) */
-enum { PARAM_POS, PARAM_PADRAO, PARAM_SPLAT, PARAM_KW, PARAM_KW_PADRAO, PARAM_KWSPLAT };
+enum { PARAM_POS, PARAM_PADRAO, PARAM_SPLAT, PARAM_KW, PARAM_KW_PADRAO, PARAM_KWSPLAT,
+       PARAM_BLOCO   /* (issue 12) &bloco */ };
 
 typedef struct {
     char  *nome;                 /* nome do método no Ruby */
@@ -964,6 +1011,10 @@ typedef struct {
     int    n_obrigatorios;       /* posicionais sem valor padrão */
     int    retorno_nao_local;    /* tem return dentro de um bloco (each, map...) */
     char  *declaracoes_fora;      /* let pendentes que existiam antes do def */
+    /* (issue 12) o bloco do método: o chamador o passa como ÚLTIMO argumento */
+    int    usa_bloco;             /* tem &bloco, yield ou block_given? */
+    char  *nome_bloco;            /* nome do &bloco, ou rb$bloco se só há yield */
+    char  *splat;                 /* nome do *resto (JS), ou NULL */
 } Metodo;
 
 #define MAX_METODOS 32
@@ -973,6 +1024,10 @@ static int topo_metodos = -1;
 /* métodos já definidos com def: o nome sozinho (sem parênteses) é chamada */
 static char **metodos_definidos = NULL;
 static int n_metodos_definidos = 0;
+
+/* (issue 12) a última chamada sem parênteses gerada foi uma declaração de classe
+ * (def_delegators, extend Forwardable): vira Trecho de declaração, como o def */
+static int chamada_declara = 0;
 
 /* nome de método no JS: par? vira par$q e salvar! vira salvar$b */
 static char *nome_chamavel(const char *nome) {
@@ -1036,6 +1091,12 @@ void gerar_parametro(int tipo, const char *nome, const char *padrao) {
             t = formatar("...%s", js);
             lista_add(&m->pos, &m->n_pos, t);
             free(t);
+            m->splat = strdup(js);
+            break;
+        case PARAM_BLOCO:   /* fica fora de pos: gerar_metodo o põe no fim da assinatura */
+            free(m->nome_bloco);
+            m->nome_bloco = strdup(js);
+            m->usa_bloco = 1;
             break;
         case PARAM_KW:
         case PARAM_KW_PADRAO:
@@ -1127,6 +1188,28 @@ char *gerar_metodo(Trecho *corpo) {
         prologo = prologo_nomeados(m);
     }
 
+    /* (issue 12) o bloco (&bloco, yield, block_given?) chega como último argumento.
+     * Sem * nem argumentos nomeados é só mais um parâmetro no fim da assinatura.
+     * Com eles o último argumento iria para a lista do * (ou do rb$args): então o
+     * bloco é retirado do fim dela, se for uma função.
+     * Limite: com valor padrão (b = 2) o bloco ocuparia o lugar do b se o
+     * chamador omitir esse argumento. */
+    if (m->usa_bloco) {
+        char *novo;
+        if (m->n_kw == 0 && !m->kw_resto && !m->splat) {
+            novo = formatar("%s%s%s", assinatura, *assinatura ? ", " : "", m->nome_bloco);
+            free(assinatura);
+            assinatura = novo;
+        } else {
+            const char *lista = (m->n_kw == 0 && !m->kw_resto) ? m->splat : "rb$args";
+            char *tirar = formatar("const %s = typeof %s[%s.length - 1] === 'function' ? %s.pop() : undefined;\n",
+                                   m->nome_bloco, lista, lista, lista);
+            novo = juntar(tirar, prologo);
+            free(tirar); free(prologo);
+            prologo = novo;
+        }
+    }
+
     char *miolo = juntar(locais, texto);
     if (m->retorno_nao_local) {     /* return dentro de each/map: sai por exceção */
         char *ind = indentar(miolo);
@@ -1143,6 +1226,7 @@ char *gerar_metodo(Trecho *corpo) {
     lista_limpar(&m->pos, &m->n_pos);
     for (int i = 0; i < m->n_kw; i++) { free(m->kw[i]); free(m->kw_js[i]); free(m->kw_padrao[i]); }
     free(m->kw); free(m->kw_js); free(m->kw_padrao); free(m->kw_resto); free(m->nome);
+    free(m->nome_bloco); free(m->splat);
     topo_metodos--;
     fechar_escopo();
     desempilhar_contexto();
@@ -1152,7 +1236,9 @@ char *gerar_metodo(Trecho *corpo) {
 /* o return está dentro de um bloco (each, map...) do método atual? */
 static int dentro_de_bloco_do_metodo(void) {
     for (int i = topo_contextos; i >= 0; i--) {
-        if (pilha_contextos[i].tipo == CONTEXTO_METODO) return 0;
+        /* (issue 12) o return de uma lambda volta só da lambda, como o de um def */
+        if (pilha_contextos[i].tipo == CONTEXTO_METODO ||
+            pilha_contextos[i].tipo == CONTEXTO_LAMBDA) return 0;
         if (pilha_contextos[i].tipo == CONTEXTO_BLOCO) return 1;
     }
     return 0;
@@ -1168,10 +1254,35 @@ char *gerar_retorno(const char *expr) {
     return formatar("return %s;", expr ? expr : "null");
 }
 
+/* (issue 12) definidas na seção da issue 12, mais abaixo */
+static char *gerar_block_given(void);
+static char *gerar_referencia_metodo(const char *args);
+char *gerar_delegacao(const char *args);
+
 /* chamada de função sem objeto: nome(args), e também nome args (sem parênteses).
  * Métodos do usuário têm prioridade sobre os embutidos. */
 char *gerar_chamada_funcao(const char *nome, const char *args) {
+    chamada_declara = 0;   /* só as chamadas de classe abaixo ligam de novo (issue 12) */
     if (!lista_tem(metodos_definidos, n_metodos_definidos, nome)) {
+        /* (issue 12) */
+        if (strcmp(nome, "block_given?") == 0)
+            return gerar_block_given();
+        if (strcmp(nome, "method") == 0 && args) {
+            char *a = tirar_parenteses(args), *r = gerar_referencia_metodo(a);
+            free(a);
+            return r;
+        }
+        if (strcmp(nome, "extend") == 0 && args) {
+            char *a = tirar_parenteses(args);
+            int forwardable = strcmp(a, "Forwardable") == 0;
+            free(a);
+            if (forwardable) {
+                chamada_declara = 1;   /* extend Forwardable: não há o que gerar */
+                return strdup("");
+            }
+        }
+        if (strcmp(nome, "def_delegators") == 0 && args)
+            return gerar_delegacao(args);
         if (strcmp(nome, "format") == 0 || strcmp(nome, "sprintf") == 0)
             return formatar("rbFormat(%s)", args ? args : "");
         if (strcmp(nome, "gets") == 0)
@@ -1187,6 +1298,20 @@ char *gerar_chamada_funcao(const char *nome, const char *args) {
 
 char *gerar_chamada(const char *nome, const char *args) {
     return gerar_chamada_funcao(nome, args);
+}
+
+/* (issue 12) nome { ... } e nome(args) do ... end: chamada de função com bloco.
+ * lambda e proc criam a função; qualquer outro nome recebe o bloco como último
+ * argumento (é assim que o def recebe o bloco do yield) */
+char *gerar_chamada_funcao_bloco(const char *nome, const char *args, const char *bloco) {
+    if (!lista_tem(metodos_definidos, n_metodos_definidos, nome)) {
+        if (strcmp(nome, "lambda") == 0) return gerar_lambda(bloco);
+        if (strcmp(nome, "proc") == 0)   return gerar_proc(bloco);
+    }
+    char *js = nome_chamavel(nome);
+    char *r = formatar("%s(%s%s%s)", js, args ? args : "", args ? ", " : "", bloco);
+    free(js);
+    return r;
 }
 
 /* um nome sozinho: variável se já foi declarada; senão é chamada de método
@@ -1208,13 +1333,163 @@ Trecho *trecho_fluxo(char *comando) {
     return novo_trecho(formatar("%s\n", comando), comando);
 }
 
-/* Issue 12 */
-char *gerar_lambda(void) { return NULL; }
-char *gerar_proc(void) { return NULL; }
-char *gerar_yield(void) { return NULL; }
-char *gerar_passagem_bloco(void) { return NULL; }
-char *gerar_require(void) { return NULL; }
-char *gerar_delegacao(void) { return NULL; }
+/* ---- Issue 12: blocos, lambdas e procs ----
+ *
+ * Um bloco é uma função do JS. Quem chama passa o bloco como ÚLTIMO argumento
+ * (lista.map { }, executar(3) { }, executar(&bloco) viram o mesmo), e o def que
+ * usa yield, block_given? ou &bloco o recebe como último parâmetro (gerar_metodo).
+ *
+ *   ->(x) { x * 2 }       ->  (x) => { return rbMultiplicar(x, 2); }
+ *   lambda do |x| ... end ->  (x) => { ... }      Proc.new { |v| ... }  ->  idem
+ *   yield a, b            ->  rb$bloco(a, b)       (ou o nome do &bloco)
+ *   block_given?          ->  (rb$bloco != null)
+ *   regra.call(v)         ->  regra(v)             (gerar_chamada_metodo)
+ *   map(&:strip)          ->  map(rbBlocoSimbolo(rbSimbolo('strip')))
+ *   method(:pagar)        ->  pagar                (a própria função)
+ *   require "x"           ->  comentário           (o Node já traz o que precisa)
+ *   def_delegators        ->  um método de classe por nome (veja gerar_delegacao) */
+
+/* function(a) {\n...} (o que gerar_bloco devolve) -> (a) => {\n...}
+ * A função de seta mantém o this de fora, como a lambda mantém o self. */
+static char *como_seta(const char *funcao) {
+    const char *prefixo = "function(";
+    const char *fim = strstr(funcao, ") {\n");
+    if (strncmp(funcao, prefixo, strlen(prefixo)) != 0 || !fim) return strdup(funcao);
+    return formatar("(%.*s) => {\n%s", (int)(fim - funcao - (long)strlen(prefixo)),
+                    funcao + strlen(prefixo), fim + 4);
+}
+
+/* ->(x) { }, ->(x) do ... end e lambda do ... end (funcao = bloco já gerado) */
+char *gerar_lambda(const char *funcao) {
+    return como_seta(funcao);
+}
+
+/* Proc.new { |v| } e proc { |v| }: no JS não há diferença para tratar, como a
+ * lambda exige a quantidade certa de argumentos no Ruby e o JS não exige */
+char *gerar_proc(const char *funcao) {
+    return gerar_lambda(funcao);
+}
+
+/* o bloco do def em que estamos; marca que ele usa bloco (NULL fora de um def) */
+static Metodo *metodo_com_bloco(void) {
+    if (topo_metodos < 0) return NULL;
+    Metodo *m = &pilha_metodos[topo_metodos];
+    m->usa_bloco = 1;
+    if (!m->nome_bloco) m->nome_bloco = strdup("rb$bloco");
+    return m;
+}
+
+/* yield, yield x, yield(x, y)  ->  rb$bloco(x, y). Devolve o valor do bloco. */
+char *gerar_yield(const char *args) {
+    Metodo *m = metodo_com_bloco();
+    if (!m) {   /* o Ruby também recusa: Invalid yield */
+        fprintf(stderr, "erro na linha %d: yield fora de um método\n", yylineno);
+        exit(1);
+    }
+    return formatar("%s(%s)", m->nome_bloco, args ? args : "");
+}
+
+/* block_given? -> o bloco foi passado? Fora de um def o Ruby responde false. */
+static char *gerar_block_given(void) {
+    Metodo *m = metodo_com_bloco();
+    if (!m) return strdup("false");
+    return formatar("(%s != null)", m->nome_bloco);
+}
+
+/* &:strip -> rbBlocoSimbolo(rbSimbolo('strip'))   (vira uma função que chama o método)
+ * &bloco e &method(:pagar) já são funções e seguem como estão. */
+char *gerar_passagem_bloco(const char *expr) {
+    if (strncmp(expr, "rbSimbolo(", 10) == 0)
+        return formatar("rbBlocoSimbolo(%s)", expr);
+    return strdup(expr);
+}
+
+/* method(:pagar) -> pagar quando pagar é um def deste programa; puts, print e p
+ * são os do runtime; o resto vira rbMetodo(this, :nome), para o método de self
+ * dentro de uma classe (issue 13) */
+static char *gerar_referencia_metodo(const char *args) {
+    const char *marca = "rbSimbolo('";
+    if (strncmp(args, marca, strlen(marca)) == 0) {
+        const char *ini = args + strlen(marca), *fim = strchr(ini, '\'');
+        if (fim && fim[1] == ')' && fim[2] == '\0') {
+            char *nome = malloc((size_t)(fim - ini) + 1);
+            memcpy(nome, ini, (size_t)(fim - ini));
+            nome[fim - ini] = '\0';
+            char *r = NULL;
+            if (lista_tem(metodos_definidos, n_metodos_definidos, nome)) r = nome_chamavel(nome);
+            else if (strcmp(nome, "puts") == 0)  r = strdup("rbPuts");
+            else if (strcmp(nome, "print") == 0) r = strdup("rbPrint");
+            else if (strcmp(nome, "p") == 0)     r = strdup("rbP");
+            free(nome);
+            if (r) return r;
+        }
+    }
+    return formatar("rbMetodo(this, %s)", args);
+}
+
+/* require "forwardable": o Node não precisa disso, então só fica um comentário no
+ * JS. O nome vem de um texto qualquer: só letras, números e / _ . - entram, para
+ * que ele nunca feche o comentário. */
+char *gerar_require(const char *biblioteca) {
+    char *nome = malloc(strlen(biblioteca) + 1), *w = nome;
+    for (const char *p = biblioteca; *p; p++)
+        if (isalnum((unsigned char)*p) || *p == '/' || *p == '_' || *p == '.' || *p == '-') *w++ = *p;
+    *w = '\0';
+    char *r = formatar("/* require %s */\n", nome);
+    free(nome);
+    return r;
+}
+
+/* def_delegators :@processador, :pagar, :total_recebido
+ * gera um método de classe por nome, que repassa a chamada ao objeto de destino:
+ *     pagar(...rb$args) {
+ *       return rbChamar(this._processador, 'pagar', ...rb$args);
+ *     }
+ * @x é this._x (a convenção das classes, issue 13); sem @ o destino é um método
+ * de self. O texto são métodos soltos: só vale dentro do corpo de uma classe.
+ * "args" vem pronto da gramática ("rbSimbolo('a'), rbSimbolo('b')"): os nomes
+ * são lidos de volta dos rbSimbolo. */
+char *gerar_delegacao(const char *args) {
+    const char *marca = "rbSimbolo('";
+    char *r = strdup(""), *alvo = NULL;
+    int n = 0;
+    for (const char *p = args; (p = strstr(p, marca)) != NULL; ) {
+        p += strlen(marca);
+        const char *fim = strchr(p, '\'');
+        if (!fim) break;
+        char *nome = malloc((size_t)(fim - p) + 1);
+        memcpy(nome, p, (size_t)(fim - p));
+        nome[fim - p] = '\0';
+        if (n++ == 0) {   /* o primeiro símbolo é o destino */
+            alvo = nome[0] == '@' ? formatar("this._%s", nome + 1) : formatar("rbChamar(this, '%s')", nome);
+        } else {
+            char *js = nome_chamavel(nome);
+            char *novo = formatar("%s%s%s(...rb$args) {\n  return rbChamar(%s, '%s', ...rb$args);\n}\n",
+                                  r, *r ? "\n" : "", js, alvo, nome);
+            free(js); free(r);
+            r = novo;
+        }
+        free(nome);
+        p = fim;
+    }
+    if (n < 2) {
+        fprintf(stderr, "erro na linha %d: def_delegators precisa do destino e de ao menos um método\n", yylineno);
+        exit(1);
+    }
+    free(alvo);
+    chamada_declara = 1;
+    return r;
+}
+
+/* instrução que é uma chamada sem parênteses: def_delegators e extend Forwardable
+ * são declarações de classe (como o def); o resto é uma expressão comum */
+Trecho *trecho_chamada(char *texto) {
+    if (chamada_declara) {
+        chamada_declara = 0;
+        return trecho_declaracao(texto);
+    }
+    return trecho_expressao(texto);
+}
 
 /* Issue 13 */
 char *gerar_classe(void) { return NULL; }
@@ -1347,6 +1622,10 @@ char *gerar_var_classe(void) { return NULL; }
  * frente, o ) tanto fecha a chamada puts(...) quanto o agrupamento (...).
  * Resolvido por precedência a favor do agrupamento, que é o que o Ruby faz.
  * Para puts(1) o resultado é o mesmo, só sai um par de parênteses a mais. */
+/* (issue 12) "yield" sozinho é o valor do bloco; "yield [a, b]", "yield -1" e
+ * "yield *args" são yield com argumento. Esta precedência é a mais baixa de todas
+ * (menor que a de [ - * **) para o conflito terminar em shift, como no Ruby. */
+%precedence YIELD_SOZINHO     /* só para %prec (não vem do léxico) */
 %precedence ARGUMENTO_UNICO   /* só para %prec (não vem do léxico) */
 %precedence FECHA_PAR
 
@@ -1379,6 +1658,8 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> expressao_relacional expressao_logica
 %type <str> valor lista_when ternario intervalo parametros_bloco bloco repeticao
 %type <str> definicao_metodo cabecalho_metodo parametros parametro chamada_sem_parenteses
+%type <str> lambda parametros_lambda nomes_lambda argumento_bloco requisicao   /* issue 12 */
+%type <trecho> corpo_lambda   /* issue 12 */
 %type <trecho> retorno
 %type <trecho> instrucao modificador condicional senao senao_final
 %type <trecho> casos resto_casos corpo linhas controle
@@ -1421,7 +1702,8 @@ instrucao : saida
           | controle { $$ = $1; }
           | definicao_metodo { $$ = trecho_declaracao($1); }   /* issue 11 */
           | retorno { $$ = $1; }                                /* issue 11 */
-          | chamada_sem_parenteses { $$ = trecho_expressao($1); }   /* issue 11 */
+          | chamada_sem_parenteses { $$ = trecho_chamada($1); }     /* issue 11 e 12 */
+          | requisicao { $$ = trecho_declaracao($1); }              /* issue 12 */
           ;
 
 /* ---- Issue 2: Strings e saída ----
@@ -1457,7 +1739,16 @@ argumentos : expressoes
                { $$ = $2; }
            | expressoes VIRGULA ELEVADO expressao
                { $$ = formatar("%s, %s", $1, $4); free($1); free($4); }
+           /* issue 12: map(&:strip), each(&bloco), foo(1, &bloco) */
+           | argumento_bloco
+           | expressoes VIRGULA argumento_bloco
+               { $$ = formatar("%s, %s", $1, $3); free($1); free($3); }
            ;
+
+/* issue 12: &:strip, &bloco, &method(:pagar). O bloco segue como último argumento. */
+argumento_bloco : E_COMERCIAL expressao
+                    { $$ = gerar_passagem_bloco($2); free($2); }
+                ;
 
 /* issue 11: *lista espalha os elementos (f(*numeros), [*a, 1]); no JS é ...lista */
 expressoes : expressao %prec ARGUMENTO_UNICO
@@ -1537,6 +1828,15 @@ primario  : NUMERO_INTEIRO
           | indexacao          /* issue 9 */
           | ABRE_PAR condicional FECHA_PAR   /* issue 7 */
               { char *v = valor_de($2); $$ = gerar_agrupamento(v); free(v); }
+          | lambda             /* issue 12 */
+          /* issue 12: yield, yield() e yield(x, y). Com argumentos sem parênteses
+           * (yield x) é a chamada_sem_parenteses. */
+          | YIELD %prec YIELD_SOZINHO
+              { $$ = gerar_yield(NULL); }
+          | YIELD ABRE_PAR FECHA_PAR
+              { $$ = gerar_yield(NULL); }
+          | YIELD ABRE_PAR argumentos FECHA_PAR
+              { $$ = gerar_yield($3); free($3); }
           ;
 
 /* ---- Issue 4: Variáveis e atribuições ----
@@ -1838,6 +2138,19 @@ chamada_funcao
     | IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR
         { $$ = gerar_chamada_funcao($1, $3);
           free($1); free($3); }
+
+    /* issue 12: função com bloco (lambda do ... end, executar(3) { |x| ... }) */
+    | IDENTIFICADOR bloco
+        { $$ = gerar_chamada_funcao_bloco($1, NULL, $2);
+          free($1); free($2); }
+
+    | IDENTIFICADOR ABRE_PAR FECHA_PAR bloco
+        { $$ = gerar_chamada_funcao_bloco($1, NULL, $4);
+          free($1); free($4); }
+
+    | IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR bloco
+        { $$ = gerar_chamada_funcao_bloco($1, $3, $5);
+          free($1); free($3); free($5); }
     ;
 
 chamada_encadeada
@@ -1934,6 +2247,9 @@ parametro : IDENTIFICADOR
               { gerar_parametro(PARAM_KW_PADRAO, $1, $2); free($1); free($2); $$ = NULL; }
           | ELEVADO IDENTIFICADOR
               { gerar_parametro(PARAM_KWSPLAT, $2, NULL); free($2); $$ = NULL; }
+          /* issue 12: def executar(&bloco) */
+          | E_COMERCIAL IDENTIFICADOR
+              { gerar_parametro(PARAM_BLOCO, $2, NULL); free($2); $$ = NULL; }
           ;
 
 /* return, return x e return x, y (devolve um vetor) */
@@ -1951,10 +2267,70 @@ retorno : RETURN
 chamada_sem_parenteses
     : IDENTIFICADOR argumentos
         { $$ = gerar_chamada($1, $2); free($1); free($2); }
+    /* issue 12: yield x, yield x, y, yield [a, b] */
+    | YIELD argumentos
+        { $$ = gerar_yield($2); free($2); }
+    /* issue 12: executar(3) { |x| ... } e executar(3) do ... end no começo de uma
+     * instrução. Como em puts (1 + 2) * 3, o (3) é lido como agrupamento e vira o
+     * argumento; o bloco vem depois dele. */
+    | IDENTIFICADOR argumentos bloco
+        { $$ = gerar_chamada_funcao_bloco($1, $2, $3);
+          free($1); free($2); free($3); }
     ;
 
 /* ---- Issue 12: Blocos, lambdas e procs ----
- * regras: lambda, argumento_bloco */
+ * regras: lambda, argumento_bloco
+ * (argumento_bloco, yield e o &bloco do def ficam junto de argumentos, primario e
+ * parametro; a chamada com bloco de uma função e Proc.new, em chamada_funcao e
+ * gerar_chamada_bloco) */
+
+/* ->(x) { x * 2 }, ->(a, b) do ... end, -> { 42 }. Os parâmetros vêm antes do
+ * corpo, então o escopo abre depois deles (como na regra bloco). */
+lambda : SETA parametros_lambda
+         {
+             empilhar_contexto(CONTEXTO_LAMBDA);
+             abrir_escopo(ESCOPO_BLOCO);
+             declarar_parametros_bloco($2);
+             $<str>$ = separar_declaracoes();
+         }
+         corpo_lambda
+         {
+             char *locais = restaurar_declaracoes($<str>3);
+             char *funcao = gerar_bloco($2, $4, locais);
+             $$ = gerar_lambda(funcao);
+             free(funcao);
+             free(locais);
+             free($2);
+             fechar_escopo();
+             desempilhar_contexto();
+         }
+       ;
+
+parametros_lambda : /* vazio */
+                      { $$ = strdup(""); }
+                  | ABRE_PAR FECHA_PAR
+                      { $$ = strdup(""); }
+                  | ABRE_PAR nomes_lambda FECHA_PAR
+                      { $$ = $2; }
+                  ;
+
+nomes_lambda : IDENTIFICADOR
+                 { $$ = nome_js($1); free($1); }
+             | nomes_lambda VIRGULA IDENTIFICADOR
+                 { char *n = nome_js($3);
+                   $$ = formatar("%s, %s", $1, n); free(n); free($1); free($3); }
+             ;
+
+corpo_lambda : ABRE_CHAVE corpo FECHA_CHAVE
+                 { $$ = $2; }
+             | DO corpo END
+                 { $$ = $2; }
+             ;
+
+/* require "forwardable" (a biblioteca vem como texto: string) */
+requisicao : REQUIRE expressao
+               { $$ = gerar_require($2); free($2); }
+           ;
 
 /* ---- Issue 13: Classes e objetos ----
  * regras: classe, corpo_classe, metodo_classe */

@@ -531,9 +531,11 @@ function rbBlocoSimbolo(nome) { // &:strip
   const n = nome instanceof RbSimbolo ? nome.nome : nome;
   return (x, ...resto) => rbChamar(x, n, ...resto);
 }
-function rbMetodo(obj, nome) { // method(:pagar)
+function rbMetodo(obj, nome) { // method(:pagar): o método de obj como função
   if (typeof nome === 'function') return nome;
   const n = nome instanceof RbSimbolo ? nome.nome : nome;
+  if (obj === null || obj === undefined || typeof obj[n] !== 'function')
+    throw new StandardError("undefined method '" + n + "' for " + rbInspect(obj));
   return obj[n].bind(obj);
 }
 function rbHashComPadrao(fn) { // Hash.new { |hash, chave| ... }
@@ -541,6 +543,8 @@ function rbHashComPadrao(fn) { // Hash.new { |hash, chave| ... }
   h.proc = fn;
   return h;
 }
+// proc.call(...) vira chamada direta quando o alvo é um nome (gerar_chamada_metodo);
+// em qualquer outra expressão, ou via &:call, vale esta linha
 Object.assign(rbMetodos, { call: (f, ...a) => f(...a) });
 
 // ---- Issue 14: Herança e sobrecarga ----
