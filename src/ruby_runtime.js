@@ -50,7 +50,7 @@ function rbToS(v) {
   if (v instanceof RbFloat) return v.toString();
   if (v instanceof RbSimbolo) return v.nome;
   if (v instanceof RbClasse) return v.name;
-  if (typeof v === 'function') return v.name;
+  if (typeof v === 'function') return v.rubyName || v.name;
   if (Array.isArray(v) || v instanceof RbHash || v instanceof RbRange) return rbInspect(v);
   if (typeof v.to_s === 'function') return v.to_s();
   return String(v);
@@ -154,7 +154,7 @@ function rbInspect(v) {
   if (v instanceof RbSimbolo) return ':' + v.nome;
   if (Array.isArray(v)) return '[' + v.map(rbInspect).join(', ') + ']';
   if (v instanceof RbClasse) return v.name;
-  if (typeof v === 'function') return v.name;
+  if (typeof v === 'function') return v.rubyName || v.name;
   if (typeof v.inspect === 'function') return v.inspect();
   if (v instanceof Error) return '#<' + v.name + ': ' + v.message + '>';
   return '#<' + (v.constructor ? v.constructor.name : 'Object') + '>';
@@ -562,6 +562,7 @@ function rbMetodo(obj, nome) { // method(:pagar): o método de obj como função
     throw new StandardError("undefined method '" + n + "' for " + rbInspect(obj));
   return obj[n].bind(obj);
 }
+Object.assign(rbMetodos, { method: rbMetodo }); // objeto.method(:nome) (issue 26)
 function rbHashComPadrao(fn) { // Hash.new { |hash, chave| ... }
   const h = new RbHash();
   h.proc = fn;
@@ -670,10 +671,13 @@ async function rbLoopAsync(fn) {
 }
 
 // ---- Issue 19: Threads ----
-// Thread começa a rodar na criação; value() espera o resultado.
+// Thread.new não para a thread principal: o corpo só começa depois que ela
+// chega no primeiro await (como no Ruby, onde a principal segue até esperar).
+// value() espera o resultado e join() espera o fim.
 class RbThread {
-  constructor(fn, ...args) { this.promessa = (async () => fn(...args))(); }
+  constructor(fn, ...args) { this.promessa = (async () => { await null; return fn(...args); })(); }
   async value() { const v = await this.promessa; return v === undefined ? null : v; }
+  async join() { await this.promessa; return this; }
 }
 function rbSleep(segundos) { return new Promise((r) => setTimeout(r, _n(segundos) * 1000)); }
 function rbRelogio() { return Number(process.hrtime.bigint()) / 1e9; } // Process.clock_gettime
@@ -711,6 +715,48 @@ class RbTarefa {
 }
 function rbAsync(fn) { return new RbTarefa(fn).promessa; } // Async do |parent| ... end
 // n.times; sem bloco (3.times.map { }) é a lista 0...n
+// each, times, map... cujo bloco espera (sleep, join, wait): uma volta de cada vez.
+// rbBreak e rbRedo chegam como throw, como no rbCada.
+async function rbBlocoAsync(col, nome, fn, ...args) {
+  async function volta(...a) {
+    for (;;) {
+      try { return { v: await fn(...a) }; } catch (sinal) {
+        if (sinal === rbRedo) continue;
+        throw sinal;
+      }
+    }
+  }
+  const hash = col instanceof RbHash;
+  const itens = hash ? col.entries() : typeof col === 'number' ? null : _pares(col);
+  const chamar = (item, i) => (hash ? volta(item[0], item[1]) : volta(item, i));
+  try {
+    switch (nome) {
+      case 'each': for (const item of itens) await chamar(item); return col;
+      case 'each_with_index': {
+        let i = 0;
+        for (const item of itens) await volta(item, i++);
+        return col;
+      }
+      case 'map': case 'collect': {
+        const r = [];
+        for (const item of itens) r.push((await chamar(item)).v);
+        return r;
+      }
+      case 'select': case 'filter': case 'reject': {
+        const manter = nome !== 'reject', r = [];
+        for (const item of itens) if (rbVerdadeiro((await chamar(item)).v) === manter) r.push(item);
+        return hash ? RbHash.de(r) : r;
+      }
+      case 'times': for (let i = 0; i < col; i++) await volta(i); return col;
+      case 'upto': for (let i = col; i <= _n(args[0]); i++) await volta(i); return col;
+      case 'downto': for (let i = col; i >= _n(args[0]); i--) await volta(i); return col;
+      default: throw new StandardError("'" + nome + "' com espera dentro do bloco não é suportado");
+    }
+  } catch (sinal) {
+    if (sinal === rbBreak) return null;
+    throw sinal;
+  }
+}
 function rbVezes(n, fn) {
   const r = [];
   for (let i = 0; i < n; i++) r.push(typeof fn === 'function' ? fn(i) : i);
@@ -778,5 +824,5 @@ module.exports = {
   // issue 16
   rbAncestrais,
   // issues 18 a 23
-  RbFiber, rbLoop, rbLoopAsync, RbThread, rbSleep, rbRelogio, Process, RbMutex, RbTarefa, rbAsync, rbVezes, RbRactor, rbStdin,
+  RbFiber, rbLoop, rbLoopAsync, RbThread, rbSleep, rbRelogio, Process, RbMutex, RbTarefa, rbAsync, rbVezes, RbRactor, rbStdin, rbBlocoAsync,
 };

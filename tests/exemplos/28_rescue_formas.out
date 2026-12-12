@@ -1,0 +1,7 @@
+1
+arg a
+tipo can't convert nil into Float
+gen qualquer RuntimeError
+lista ArgumentError
+std ZeroDivisionError
+[10, -1]
