@@ -741,6 +741,10 @@ class RbRactor {
 
 // ---- Issue 23: Referências e escopos ----
 const rbStdin = { gets: rbGets }; // $stdin.gets
+// a.equal?(b): as duas variáveis apontam para o mesmo objeto? Array, Hash e objetos
+// são objetos do JS e comparam por identidade; texto e número comparam pelo valor
+// (o JS não distingue "a" de outro "a")
+Object.assign(rbMetodos, { 'equal?': (a, b) => a === b });
 
 // ---- Issue 24: Integração do runtime ----
 module.exports = {

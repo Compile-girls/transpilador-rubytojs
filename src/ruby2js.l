@@ -511,7 +511,18 @@ ESPACO      [ \t]
 <INITIAL,INTERP>"::"  { DEVOLVE(DOIS_PONTOS_DUPLO); }
 
   /* ---- Issue 23: Referências e escopos ----
-   * tokens: VAR_GLOBAL, VAR_CLASSE */
+   * tokens: VAR_GLOBAL, VAR_CLASSE
+   * $nome e @@nome: o texto vai COM o prefixo ($ ou @@), que gerar_atribuicao e
+   * gerar_global/gerar_var_classe usam para saber de qual tipo é. O @ simples
+   * (VAR_INSTANCIA) exige uma letra depois, então não confunde com @@. */
+<INITIAL,INTERP>"$"[A-Za-z_]{IDENT_CHAR}* {
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(VAR_GLOBAL);
+               }
+<INITIAL,INTERP>"@@"[A-Za-z_]{IDENT_CHAR}* {
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(VAR_CLASSE);
+               }
 
   /* ---- Issue 4: IDENTIFICADOR e CONSTANTE ----
    * Ficam aqui embaixo DE PROPÓSITO. Palavras reservadas (if, def, end, true...)
