@@ -25,6 +25,7 @@ static FILE *saida = NULL;   /* arquivo .js de saída (aberto em main) */
 static int usa_temporario = 0;   /* o programa tem && ou || (issue 6) */
 static char **globais = NULL;    /* as $globais usadas, declaradas no começo (issue 23) */
 static int n_globais = 0;
+static int nivel_resgate = 0;    /* quantos rescue estão abertos agora (issue 26) */
 
 
 /* ==================== 1. FUNÇÕES EM C ==================== */
@@ -119,6 +120,16 @@ char *gerar_saida(const char *funcao, const char *args) {
 /* corpo já escapado -> template literal */
 char *gerar_string(const char *corpo) {
     return formatar("`%s`", corpo);
+}
+
+/* (issue 26) "a" "b" (dois literais vizinhos, também com \ no fim da linha) valem um só:
+ * `a` e `b` viram `ab` */
+char *juntar_literais(const char *a, const char *b) {
+    size_t la = strlen(a);
+    char *r = malloc(la + strlen(b) + 1);
+    memcpy(r, a, la - 1);            /* sem a crase do fim de a */
+    strcpy(r + la - 1, b + 1);       /* sem a crase do começo de b */
+    return r;
 }
 
 /* #{expr}  ->  ${rbToS(expr)} */
@@ -237,6 +248,19 @@ void declarar_variavel(const char *nome) {
         lista_add(&escopos[topo].nomes, &escopos[topo].n_nomes, nome);
 }
 
+/* esquece um nome do escopo atual (a variável do rescue só existe dentro dele) */
+void remover_variavel(const char *nome) {
+    Escopo *e = &escopos[topo];
+    for (int i = 0; i < e->n_nomes; i++) {
+        if (strcmp(e->nomes[i], nome) == 0) {
+            free(e->nomes[i]);
+            e->nomes[i] = e->nomes[e->n_nomes - 1];
+            e->n_nomes--;
+            return;
+        }
+    }
+}
+
 /* 1 se o nome já foi declarado e é visível daqui. A busca sobe do escopo
  * atual para os de fora e para ao passar por um def. Constantes (maiúscula)
  * são sempre visíveis, como no Ruby. */
@@ -278,6 +302,7 @@ char *fechar_bloco_js(void) {
 /* Palavras que o Ruby aceita como nome de variável mas o JS não (var, new...).
  * Ganham um _ no fim: var -> var_ */
 static char *nome_js(const char *nome) {
+    if (strcmp(nome, "TypeError") == 0) return strdup("RbTypeError");   /* issue 26: não o do JS */
     static const char *reservadas[] = {
         "var", "new", "function", "delete", "typeof", "void", "this", "null",
         "undefined", "default", "switch", "const", "let", "static", "export",
@@ -1115,6 +1140,12 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
     if (usou_thread && strcmp(nome, "map") == 0 && args &&
         strcmp(args, "rbBlocoSimbolo(rbSimbolo('value'))") == 0)
         return gerar_value(alvo, 1);
+    /* (issue 26) thread.join e threads.each(&:join) esperam o fim das threads */
+    if (usou_thread && strcmp(nome, "join") == 0 && !args)
+        return formatar("(await rbChamar(%s, 'join'))", alvo);
+    if (usou_thread && (strcmp(nome, "each") == 0 || strcmp(nome, "map") == 0) && args &&
+        strcmp(args, "rbBlocoSimbolo(rbSimbolo('join'))") == 0)
+        return formatar("(await Promise.all(rbChamar(%s, 'map', rbBlocoSimbolo(rbSimbolo('join')))))", alvo);
     /* (issue 21) tarefa.wait, tarefas.map(&:wait) e tarefa.sleep(s) esperam */
     if (usou_async && strcmp(nome, "wait") == 0 && !args)
         return gerar_wait(alvo, 0);
@@ -1139,6 +1170,82 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
 /* Chamada de função sem objeto: format(...), foo(1, 2)... (definida na issue 11) */
 char *gerar_chamada_funcao(const char *nome, const char *args);
 
+/* (issue 26) 1 se o texto JS tem um await que é dele mesmo: o await de dentro de uma
+ * função async que já está no texto (o bloco de um Thread.new, de um parent.async)
+ * não conta, porque pertence àquela função. Cuida de strings e de ${ } nos
+ * template literals, para não confundir texto do programa com código. */
+static const char *varrer_await(const char *p, int *achou, int dentro_chave) {
+    while (*p) {
+        char c = *p;
+        if (c == '\'' || c == '"') {
+            p++;
+            while (*p && *p != c) p += (*p == '\\' && p[1]) ? 2 : 1;
+            if (*p) p++;
+        } else if (c == '`') {
+            p++;
+            while (*p && *p != '`') {
+                if (*p == '\\' && p[1]) p += 2;
+                else if (p[0] == '$' && p[1] == '{') p = varrer_await(p + 2, achou, 1);
+                else p++;
+            }
+            if (*p) p++;
+        } else if (c == '/' && p[1] == '/') {
+            while (*p && *p != '\n') p++;
+        } else if (c == '{') {
+            p = varrer_await(p + 1, achou, 1);
+        } else if (c == '}') {
+            p++;
+            if (dentro_chave) return p;
+        } else if (isalpha((unsigned char)c) || c == '_' || c == '$') {
+            const char *ini = p;
+            while (isalnum((unsigned char)*p) || *p == '_' || *p == '$') p++;
+            size_t n = (size_t)(p - ini);
+            int depois_de_ponto = (ini[-1] == '.');
+            if (n == 5 && !depois_de_ponto && strncmp(ini, "await", 5) == 0) {
+                *achou = 1;
+            } else if (n == 5 && !depois_de_ponto && strncmp(ini, "async", 5) == 0) {
+                /* função async aninhada: pula até o fim do corpo dela */
+                while (*p && *p != '{') {
+                    if (*p == '\'' || *p == '"' || *p == '`') {
+                        char q = *p++;
+                        while (*p && *p != q) p += (*p == '\\' && p[1]) ? 2 : 1;
+                        if (*p) p++;
+                    } else p++;
+                }
+                if (*p == '{') { int ignorado = 0; p = varrer_await(p + 1, &ignorado, 1); }
+            }
+        } else {
+            p++;
+        }
+    }
+    return p;
+}
+
+static int await_proprio(const char *js) {
+    int achou = 0;
+    char *t = formatar(" %s", js);   /* o espaço garante que ini[-1] existe */
+    varrer_await(t + 1, &achou, 0);
+    free(t);
+    return achou;
+}
+
+/* quais métodos do Ruby têm versão que espera o bloco, uma volta de cada vez (rbBlocoAsync) */
+static int iterador_async(const char *nome) {
+    static const char *nomes[] = { "each", "times", "map", "collect", "each_with_index",
+                                   "select", "filter", "reject", "upto", "downto", NULL };
+    for (int i = 0; nomes[i]; i++) if (strcmp(nome, nomes[i]) == 0) return 1;
+    return 0;
+}
+
+/* alvo.nome(args) do ... end com await dentro do bloco: o bloco vira async e o
+ * runtime espera cada volta antes da próxima */
+static char *gerar_bloco_async(const char *alvo, const char *nome, const char *args, const char *bloco) {
+    char *fn = funcao_async(bloco);
+    char *r = formatar("(await rbBlocoAsync(%s, '%s', %s%s%s))", alvo, nome, fn, args ? ", " : "", args ? args : "");
+    free(fn);
+    return r;
+}
+
 /* alvo.nome do ... end  e  alvo.nome { ... }   (bloco já gerado como function)
  * each vira rbCada; Hash.new { |h, k| ... } vira rbHashComPadrao (issue 9) */
 char *gerar_chamada_bloco(
@@ -1147,7 +1254,7 @@ char *gerar_chamada_bloco(
     const char *args,
     const char *bloco
 ) {
-    if (strcmp(nome, "each") == 0)
+    if (strcmp(nome, "each") == 0 && !await_proprio(bloco))
         return formatar("rbCada(%s, %s)", alvo, bloco);
 
     /* (issue 12) Proc.new do |v| ... end */
@@ -1176,6 +1283,10 @@ char *gerar_chamada_bloco(
 
     if (strcmp(alvo, "Hash") == 0 && strcmp(nome, "new") == 0)
         return formatar("rbHashComPadrao(%s)", bloco);
+
+    /* (issue 26) each, times, map... com sleep, join ou wait dentro do bloco */
+    if (iterador_async(nome) && await_proprio(bloco))
+        return gerar_bloco_async(alvo, nome, args, bloco);
 
     char *r = args ? formatar("rbChamar(%s, '%s', %s, %s)", alvo, nome, args, bloco)
                    : formatar("rbChamar(%s, '%s', %s)", alvo, nome, bloco);
@@ -1561,7 +1672,7 @@ char *gerar_chamada_funcao(const char *nome, const char *args) {
         if (strcmp(nome, "sleep") == 0)   /* issue 19 */
             return gerar_sleep(args);
         if (strcmp(nome, "raise") == 0)
-            return formatar("rbRaise(%s)", args ? args : "");
+            return formatar("rbRaise(%s)", args ? args : (nivel_resgate > 0 ? "rb$erro" : ""));
     }
     return chamada_de_funcao(nome, args);
 }
@@ -1753,6 +1864,48 @@ char *gerar_delegacao(const char *args) {
     return r;
 }
 
+/* (issue 26) def_delegators e def_delegator no corpo da classe. "nomes" vem separado por
+ * vírgula ("@processador,pagar,total_recebido"): o destino e os métodos. */
+char *gerar_delegacao_membro(const char *macro, const char *nomes) {
+    if (strcmp(macro, "def_delegators") == 0) {
+        char *args = strdup("");
+        const char *p = nomes;
+        while (*p) {
+            const char *fim = strchr(p, ',');
+            size_t n = fim ? (size_t)(fim - p) : strlen(p);
+            char *novo = formatar("%s%srbSimbolo('%.*s')", args, *args ? ", " : "", (int)n, p);
+            free(args);
+            args = novo;
+            p = fim ? fim + 1 : p + n;
+        }
+        char *r = gerar_delegacao(args);
+        chamada_declara = 0;   /* aqui quem declara é o corpo da classe, e não a instrução */
+        free(args);
+        return r;
+    }
+    /* def_delegator :@alvo, :metodo, :apelido  (o apelido é opcional) */
+    char *copia = strdup(nomes);
+    char *alvo = copia, *metodo = NULL, *apelido = NULL;
+    char *v = strchr(copia, ',');
+    if (v) { *v = '\0'; metodo = v + 1; v = strchr(metodo, ','); if (v) { *v = '\0'; apelido = v + 1; } }
+    if (!metodo) {
+        fprintf(stderr, "erro na linha %d: def_delegator precisa do destino e do método\n", yylineno);
+        exit(1);
+    }
+    char *destino = alvo[0] == '@' ? formatar("this._%s", alvo + 1) : formatar("rbChamar(this, '%s')", alvo);
+    char *js = nome_chamavel(apelido ? apelido : metodo);
+    char *r = formatar("%s(...rb$args) {\n  return rbChamar(%s, '%s', ...rb$args);\n}\n", js, destino, metodo);
+    free(js); free(destino); free(copia);
+    return r;
+}
+
+/* (issue 26) extend Forwardable no corpo da classe: o JS não precisa de nada */
+char *gerar_extend_membro(const char *macro, const char *modulo) {
+    if (strcmp(macro, "extend") == 0 && strcmp(modulo, "Forwardable") == 0) return strdup("");
+    fprintf(stderr, "erro na linha %d: '%s %s' não é suportado no corpo da classe\n", yylineno, macro, modulo);
+    return NULL;
+}
+
 /* instrução que é uma chamada sem parênteses: def_delegators e extend Forwardable
  * são declarações de classe (como o def); o resto é uma expressão comum */
 Trecho *trecho_chamada(char *texto) {
@@ -1913,8 +2066,10 @@ char *gerar_constante_classe(const char *nome, const char *expr) {
  * "nomes" vem separado por vírgula ("a,b"). Devolve NULL (e avisa) para outra
  * macro: attr_writer, attr_accessor, private... não fazem parte desta issue. */
 char *gerar_attr_reader(const char *macro, const char *nomes) {
+    if (strcmp(macro, "def_delegators") == 0 || strcmp(macro, "def_delegator") == 0)
+        return gerar_delegacao_membro(macro, nomes);   /* issue 26 */
     if (strcmp(macro, "attr_reader") != 0) {
-        fprintf(stderr, "erro na linha %d: '%s' não é suportado no corpo da classe (só attr_reader)\n",
+        fprintf(stderr, "erro na linha %d: '%s' não é suportado no corpo da classe (só attr_reader e def_delegators)\n",
                 yylineno, macro);
         return NULL;
     }
@@ -2034,57 +2189,96 @@ char *gerar_operador(const char *nome) {
     return nome_operador(nome);
 }
 
-/* Issue 15 */
-Trecho *gerar_resgate(Trecho *corpo, char *classe, char *variavel) {
-    char *texto = como_comandos(corpo);
+/* ---- Issue 15 e 26: tratamento de exceção ----
+ * begin/rescue/else/ensure/end, e também rescue/else/ensure direto no corpo de um def.
+ *
+ * A "cabeça" de um rescue (rescue A, B => e) viaja como o texto "A,B\1e": as classes,
+ * um byte 1 e a variável (qualquer das duas pode ser vazia).
+ *
+ * Cada parte guarda duas formas: a normal (como_comandos) e a "retorno", em que a
+ * última instrução de cada ramo devolve o valor (o def ou bloco que termina em
+ * begin/rescue devolve o valor do ramo que rodou, como no Ruby). */
 
-    if (variavel) {
-        char *chamada = formatar("%s()", variavel);
-        size_t tamanho = strlen(texto);
-        size_t tamanho_var = strlen(variavel);
-        size_t tamanho_chamada = strlen(chamada);
+char *montar_cabeca(const char *classes, const char *variavel) {
+    return formatar("%s\x01%s", classes ? classes : "", variavel ? variavel : "");
+}
 
-        char *corrigido = malloc(tamanho + 1);
-        char *origem = texto;
-        char *destino = corrigido;
-        char *achado;
+static char *cabeca_classes(const char *cabeca) {
+    const char *sep = strchr(cabeca, '\x01');
+    size_t n = (size_t)(sep - cabeca);
+    char *r = malloc(n + 1);
+    memcpy(r, cabeca, n);
+    r[n] = '\0';
+    return r;
+}
 
-        while ((achado = strstr(origem, chamada)) != NULL) {
-            size_t antes = achado - origem;
-            memcpy(destino, origem, antes);
-            destino += antes;
-            memcpy(destino, variavel, tamanho_var);
-            destino += tamanho_var;
-            origem = achado + tamanho_chamada;
-        }
+static char *cabeca_variavel(const char *cabeca) {
+    return strdup(strchr(cabeca, '\x01') + 1);
+}
 
-        strcpy(destino, origem);
-        free(texto);
-        free(chamada);
-        texto = corrigido;
+/* ao começar o corpo do rescue: a variável (=> erro) passa a existir, para que erro.message
+ * não vire uma chamada de método; nivel_resgate liga o raise sozinho (relançar) */
+static int resgate_declarou[64];
+
+void entrar_resgate(const char *cabeca) {
+    char *variavel = cabeca_variavel(cabeca);
+    int nova = 0;
+    if (*variavel && !variavel_declarada(variavel)) {
+        declarar_variavel(variavel);
+        nova = 1;
     }
+    if (nivel_resgate >= 0 && nivel_resgate < 64) resgate_declarou[nivel_resgate] = nova;
+    nivel_resgate++;
+    free(variavel);
+}
 
+void sair_resgate(const char *cabeca) {
+    nivel_resgate--;
+    if (nivel_resgate >= 0 && nivel_resgate < 64 && resgate_declarou[nivel_resgate]) {
+        char *variavel = cabeca_variavel(cabeca);
+        remover_variavel(variavel);   /* o let dela é do bloco do catch */
+        free(variavel);
+    }
+}
+
+/* rb$erro instanceof A || rb$erro instanceof B; sem classe, qualquer erro */
+static char *condicao_classes(const char *classes) {
+    if (!*classes) return strdup("true");
+    char *r = strdup("");
+    const char *p = classes;
+    int primeira = 1;
+    while (*p) {
+        const char *fim = strchr(p, ',');
+        size_t n = fim ? (size_t)(fim - p) : strlen(p);
+        char *nome = malloc(n + 1);
+        memcpy(nome, p, n);
+        nome[n] = '\0';
+        char *js = gerar_variavel(nome);
+        char *item = formatar("rb$erro instanceof %s", js);
+        char *novo = formatar("%s%s%s", r, primeira ? "" : " || ", item);
+        free(r); free(js); free(item); free(nome);
+        r = novo;
+        primeira = 0;
+        p = fim ? fim + 1 : p + n;
+    }
+    return r;
+}
+
+static char *montar_resgate(const char *texto, const char *classes, const char *variavel) {
     char *ind = indentar(texto);
-    char *condicao = strdup("true");
-
-    if (classe) {
-        free(condicao);
-        char *nome = gerar_variavel(classe);
-        condicao = formatar("rb$erro instanceof %s", nome);
-        free(nome);
-        free(classe);
-    }
-
+    char *condicao = condicao_classes(classes);
     char *js;
 
-    if (variavel) {
+    if (*variavel) {
+        char *v = nome_js(variavel);
         js = formatar(
             "if (!rb$capturado && (%s)) {\n"
             "rb$capturado = true;\n"
             "let %s = rb$erro;\n"
             "%s}\n",
-            condicao, variavel, ind
+            condicao, v, ind
         );
+        free(v);
     } else {
         js = formatar(
             "if (!rb$capturado && (%s)) {\n"
@@ -2095,12 +2289,43 @@ Trecho *gerar_resgate(Trecho *corpo, char *classe, char *variavel) {
     }
 
     free(condicao);
+    free(ind);
+    return js;
+}
+
+Trecho *gerar_resgate(Trecho *corpo, const char *cabeca) {
+    char *classes = cabeca_classes(cabeca);
+    char *variavel = cabeca_variavel(cabeca);
+    char *texto = como_comandos(corpo);
+    char *texto_retorno = aplicar_retorno_implicito(corpo);
+
+    Trecho *resultado = novo_trecho(montar_resgate(texto, classes, variavel), strdup("null"));
+    resultado->retorno = montar_resgate(texto_retorno, classes, variavel);
+
+    free(classes);
     free(variavel);
     free(texto);
-    free(ind);
+    free(texto_retorno);
     liberar_trecho(corpo);
+    return resultado;
+}
 
-    return novo_trecho(js, strdup("null"));
+/* o texto da forma "retorno" de uma parte (ou a normal, se ela não tem) */
+static char *texto_retorno_de(const Trecho *t) {
+    return t->retorno ? strdup(t->retorno) : como_comandos(t);
+}
+
+/* rescue A ... rescue B ...: uma lista só, nas duas formas */
+Trecho *juntar_resgates(Trecho *a, Trecho *b) {
+    if (!a) return b;
+    char *c1 = como_comandos(a), *c2 = como_comandos(b);
+    char *r1 = texto_retorno_de(a), *r2 = texto_retorno_de(b);
+    Trecho *novo = novo_trecho(juntar(c1, c2), strdup("null"));
+    novo->retorno = juntar(r1, r2);
+    free(c1); free(c2); free(r1); free(r2);
+    liberar_trecho(a);
+    liberar_trecho(b);
+    return novo;
 }
 
 Trecho *gerar_garantia(Trecho *corpo) {
@@ -2111,12 +2336,9 @@ Trecho *gerar_garantia(Trecho *corpo) {
     return novo_trecho(texto, strdup("null"));
 }
 
-
-Trecho *gerar_tratamento(Trecho *corpo, Trecho *resgates,
-                         Trecho *alternativa, Trecho *garantia) {
-    char *texto = como_comandos(corpo);
-    char *ind = indentar(texto);
-
+/* o JS do begin; as partes são textos de comandos (resg, alt e gar podem ser NULL) */
+static char *montar_tratamento(const char *corpo, const char *resg, const char *alt, const char *gar) {
+    char *ind = indentar(corpo);
     char *js = formatar(
         "{\n"
         "let rb$semErro = false;\n"
@@ -2126,11 +2348,10 @@ Trecho *gerar_tratamento(Trecho *corpo, Trecho *resgates,
         "}",
         ind
     );
+    free(ind);
 
-    if (resgates) {
-        char *parte = como_comandos(resgates);
-        char *ind_resgates = indentar(parte);
-
+    if (resg) {
+        char *ind_resgates = indentar(resg);
         char *novo = formatar(
             " catch (rb$erro) {\n"
             "let rb$capturado = false;\n"
@@ -2139,76 +2360,68 @@ Trecho *gerar_tratamento(Trecho *corpo, Trecho *resgates,
             "}\n",
             ind_resgates
         );
-
         char *combinado = juntar(js, novo);
-
-        free(js);
-        free(parte);
-        free(ind_resgates);
-        free(novo);
-
+        free(js); free(ind_resgates); free(novo);
         js = combinado;
-        liberar_trecho(resgates);
     } else {
         char *novo = juntar(js, " catch (rb$erro) { throw rb$erro; }\n");
         free(js);
         js = novo;
     }
 
-    if (alternativa) {
-        char *parte = como_comandos(alternativa);
-        char *ind_alternativa = indentar(parte);
-
+    if (alt) {
+        char *ind_alternativa = indentar(alt);
         char *novo = formatar(
             "if (rb$semErro) {\n"
             "%s"
             "}\n",
             ind_alternativa
         );
-
         char *combinado = juntar(js, novo);
-
-        free(js);
-        free(parte);
-        free(ind_alternativa);
-        free(novo);
-
+        free(js); free(ind_alternativa); free(novo);
         js = combinado;
-        liberar_trecho(alternativa);
     }
 
-    int tem_garantia = (garantia != NULL);
-
-    if (garantia) {
-        char *parte = como_comandos(garantia);
-        char *ind_garantia = indentar(parte);
-
+    if (gar) {
+        char *ind_garantia = indentar(gar);
         char *js_fechado = juntar(js, "\n}\n");
         char *ind_js = indentar(js_fechado);
-
         char *envolvido = formatar(
             "try {\n%s} finally {\n%s}\n",
             ind_js,
             ind_garantia
         );
-
-        free(js);
-        free(parte);
-        free(ind_garantia);
-        free(js_fechado);
-        free(ind_js);
-
+        free(js); free(ind_garantia); free(js_fechado); free(ind_js);
         js = envolvido;
-        liberar_trecho(garantia);
+    } else {
+        char *fechado = juntar(js, "\n}\n");
+        free(js);
+        js = fechado;
     }
 
-    char *comando = tem_garantia ? strdup(js) : juntar(js, "\n}\n");
-    char *retorno = juntar(comando, "return null;\n");
+    return js;
+}
 
-    free(texto);
-    free(ind);
-    free(js);
+Trecho *gerar_tratamento(Trecho *corpo, Trecho *resgates,
+                         Trecho *alternativa, Trecho *garantia) {
+    /* com else, o valor do begin é o do else; sem ele, o do corpo */
+    char *c = como_comandos(corpo);
+    char *c_retorno = alternativa ? como_comandos(corpo) : aplicar_retorno_implicito(corpo);
+    char *r = resgates ? como_comandos(resgates) : NULL;
+    char *r_retorno = resgates ? texto_retorno_de(resgates) : NULL;
+    char *a = alternativa ? como_comandos(alternativa) : NULL;
+    char *a_retorno = alternativa ? aplicar_retorno_implicito(alternativa) : NULL;
+    char *g = garantia ? como_comandos(garantia) : NULL;
+
+    char *comando = montar_tratamento(c, r, a, g);
+    char *com_valor = montar_tratamento(c_retorno, r_retorno, a_retorno, g);
+    char *retorno = juntar(com_valor, "return null;\n");
+
+    free(c); free(c_retorno); free(r); free(r_retorno); free(a); free(a_retorno); free(g); free(com_valor);
     liberar_trecho(corpo);
+    liberar_trecho(resgates);
+    liberar_trecho(alternativa);
+    liberar_trecho(garantia);
 
     Trecho *resultado = novo_trecho(comando, strdup("null"));
     resultado->retorno = retorno;
@@ -2216,9 +2429,106 @@ Trecho *gerar_tratamento(Trecho *corpo, Trecho *resgates,
     return resultado;
 }
 
+/* rescue/else/ensure direto no def: o corpo do método vira o begin. As variáveis criadas
+ * no corpo (let x = ... na margem) passam a ser declaradas antes do try, para valerem
+ * também no rescue, no else e no ensure */
+static char *tirar_lets(char *texto, char ***nomes, int *n) {
+    char *saida = malloc(strlen(texto) + 1);
+    size_t o = 0;
+    const char *p = texto;
+
+    while (*p) {
+        const char *fim = strchr(p, '\n');
+        size_t tam = fim ? (size_t)(fim - p + 1) : strlen(p);
+        int tratada = 0;
+
+        if (strncmp(p, "let ", 4) == 0) {
+            const char *q = p + 4;
+            size_t k = 0;
+            while (isalnum((unsigned char)q[k]) || q[k] == '_' || q[k] == '$') k++;
+            if (k > 0 && strncmp(q + k, " = ", 3) == 0) {          /* let x = valor; */
+                char *nome = malloc(k + 1);
+                memcpy(nome, q, k);
+                nome[k] = '\0';
+                if (!lista_tem(*nomes, *n, nome)) lista_add(nomes, n, nome);
+                free(nome);
+                memcpy(saida + o, q, tam - 4);                     /* a linha sem o "let " */
+                o += tam - 4;
+                tratada = 1;
+            } else if (k > 0 && (q[k] == ',' || q[k] == ';')) {    /* let a, b; */
+                const char *s = q;
+                int ok = 1;
+                char **novos = NULL;
+                int n_novos = 0;
+                while (ok) {
+                    size_t m = 0;
+                    while (isalnum((unsigned char)s[m]) || s[m] == '_' || s[m] == '$') m++;
+                    if (m == 0) { ok = 0; break; }
+                    char *nome = malloc(m + 1);
+                    memcpy(nome, s, m);
+                    nome[m] = '\0';
+                    lista_add(&novos, &n_novos, nome);
+                    free(nome);
+                    s += m;
+                    if (s[0] == ',' && s[1] == ' ') { s += 2; continue; }
+                    if (s[0] == ';' && (s[1] == '\n' || s[1] == '\0')) break;
+                    ok = 0;
+                }
+                if (ok) {
+                    for (int i = 0; i < n_novos; i++)
+                        if (!lista_tem(*nomes, *n, novos[i])) lista_add(nomes, n, novos[i]);
+                    tratada = 1;                                   /* a linha some */
+                }
+                lista_limpar(&novos, &n_novos);
+            }
+        }
+
+        if (!tratada) {
+            memcpy(saida + o, p, tam);
+            o += tam;
+        }
+        p += tam;
+    }
+
+    saida[o] = '\0';
+    free(texto);
+    return saida;
+}
+
+Trecho *corpo_do_metodo(Trecho *corpo, Trecho *resgates, Trecho *alternativa, Trecho *garantia) {
+    if (!resgates && !alternativa && !garantia) return corpo;
+
+    char **nomes = NULL;
+    int n = 0;
+    corpo->antes = tirar_lets(corpo->antes, &nomes, &n);
+    corpo->comando = tirar_lets(corpo->comando, &nomes, &n);
+    if (corpo->retorno) corpo->retorno = tirar_lets(corpo->retorno, &nomes, &n);
+
+    Trecho *t = gerar_tratamento(corpo, resgates, alternativa, garantia);
+
+    if (n > 0) {
+        char *lista = strdup("");
+        for (int i = 0; i < n; i++) {
+            char *novo = formatar("%s%s%s", lista, i > 0 ? ", " : "", nomes[i]);
+            free(lista);
+            lista = novo;
+        }
+        char *decl = formatar("let %s;\n", lista);
+        char *c = juntar(decl, t->comando);
+        char *r = juntar(decl, t->retorno);
+        free(t->comando); free(t->retorno);
+        t->comando = c;
+        t->retorno = r;
+        free(decl); free(lista);
+    }
+    lista_limpar(&nomes, &n);
+    return t;
+}
+
 
 Trecho *gerar_raise(const char *args) {
-    char *chamada = formatar("rbRaise(%s)", args ? args : "");
+    /* raise sozinho, dentro de um rescue, relança a exceção capturada (issue 26) */
+    char *chamada = formatar("rbRaise(%s)", args ? args : (nivel_resgate > 0 ? "rb$erro" : ""));
     return trecho_expressao(chamada);
 }
 
@@ -2593,7 +2903,8 @@ char *gerar_var_classe_membro(const char *nome, const char *expr) {
 %type <str> variavel              /* issue 23 */
 %type <trecho> corpo_lambda   /* issue 12 */
 %type <trecho> instrucao modificador condicional senao senao_final retorno
-%type <trecho> tratamento lancamento resgates garantia alternativa
+%type <trecho> tratamento lancamento resgates resgate garantia alternativa
+%type <str> cabeca_resgate lista_classes   /* issue 26 */
 %type <trecho> casos resto_casos corpo linhas controle
 
 
@@ -2700,6 +3011,12 @@ string   : STRING
                $$ = gerar_string(t); free(t); free($1); }
          | STRING_INICIO partes_string STRING_FIM
              { $$ = gerar_string($2); free($2); }
+         | string STRING   /* issue 26: "a" "b" */
+             { char *t = escapar_texto($2), *s = gerar_string(t);
+               $$ = juntar_literais($1, s); free(t); free(s); free($1); free($2); }
+         | string STRING_INICIO partes_string STRING_FIM
+             { char *s = gerar_string($3);
+               $$ = juntar_literais($1, s); free(s); free($1); free($3); }
          ;
 
 /* Dentro de #{ } cabe uma expressão (issue 3). */
@@ -3186,14 +3503,14 @@ chamada_encadeada
 definicao_metodo
     : DEF nome_metodo
         { iniciar_metodo($2); }
-      cabecalho_metodo FIMDELINHA corpo END
-        { $$ = gerar_metodo($6); free($2); }
+      cabecalho_metodo FIMDELINHA corpo resgates alternativa garantia END
+        { $$ = gerar_metodo(corpo_do_metodo($6, $7, $8, $9)); free($2); }
 
     /* Métodos de classe: def self.nome */
     | DEF SELF PONTO IDENTIFICADOR
         { iniciar_metodo_classe($4); }
-      cabecalho_metodo FIMDELINHA corpo END
-        { $$ = gerar_metodo($8); free($4); }
+      cabecalho_metodo FIMDELINHA corpo resgates alternativa garantia END
+        { $$ = gerar_metodo(corpo_do_metodo($8, $9, $10, $11)); free($4); }
     ;
     
 cabecalho_metodo
@@ -3367,6 +3684,9 @@ membro_classe : metodo_classe
               | IDENTIFICADOR ABRE_PAR lista_simbolos FECHA_PAR
                   { $$ = gerar_attr_reader($1, $3); free($1); free($3);
                     if (!$$) YYABORT; }
+              | IDENTIFICADOR CONSTANTE   /* issue 26: extend Forwardable */
+                  { $$ = gerar_extend_membro($1, $2); free($1); free($2);
+                    if (!$$) YYABORT; }
               ;
 
 metodo_classe : definicao_metodo
@@ -3415,48 +3735,50 @@ lancamento
         }
     ;
 
+    /* abrir_bloco_js / fechar_bloco_js: as variáveis criadas dentro do begin valem no
+     * else e depois do end, como no Ruby (issue 26) */
     tratamento
-        : BEGIN_BLOCO FIMDELINHA corpo resgates alternativa garantia END
+        : BEGIN_BLOCO FIMDELINHA { abrir_bloco_js(); } corpo resgates alternativa garantia END
             {
-                $$ = gerar_tratamento($3, $4, $5, $6);
+                $$ = gerar_tratamento($4, $5, $6, $7);
+                guardar_declaracoes(fechar_bloco_js());
             }
         ;
 
+    /* rescue, rescue A, rescue A, B, rescue => e, rescue A => e, rescue A, B => e, em
+     * qualquer cláusula (issue 26) */
     resgates
         : /* vazio */
             { $$ = NULL; }
-        | RESCUE FIMDELINHA corpo
-            { $$ = gerar_resgate($3, NULL, NULL); }
-        | RESCUE CONSTANTE FIMDELINHA corpo
-            { $$ = gerar_resgate($4, $2, NULL); }
-        | RESCUE CONSTANTE SETA_HASH IDENTIFICADOR FIMDELINHA corpo
+        | resgates resgate
+            { $$ = juntar_resgates($1, $2); }
+        ;
+
+    resgate
+        : cabeca_resgate FIMDELINHA { entrar_resgate($1); } corpo
             {
-                $$ = gerar_resgate($6, $2, $4);
+                $$ = gerar_resgate($4, $1);
+                sair_resgate($1);
+                free($1);
             }
-        | resgates RESCUE FIMDELINHA corpo
-            {
-                Trecho *novo = gerar_resgate($4, NULL, NULL);
-                char *a = como_comandos($1);
-                char *b = como_comandos(novo);
-                char *j = juntar(a, b);
-                $$ = novo_trecho(j, strdup("null"));
-                free(a);
-                free(b);
-                liberar_trecho($1);
-                liberar_trecho(novo);
-            }
-        | resgates RESCUE CONSTANTE FIMDELINHA corpo
-            {
-                Trecho *novo = gerar_resgate($5, $3, NULL);
-                char *a = como_comandos($1);
-                char *b = como_comandos(novo);
-                char *j = juntar(a, b);
-                $$ = novo_trecho(j, strdup("null"));
-                free(a);
-                free(b);
-                liberar_trecho($1);
-                liberar_trecho(novo);
-            }
+        ;
+
+    cabeca_resgate
+        : RESCUE
+            { $$ = montar_cabeca(NULL, NULL); }
+        | RESCUE lista_classes
+            { $$ = montar_cabeca($2, NULL); free($2); }
+        | RESCUE SETA_HASH IDENTIFICADOR
+            { $$ = montar_cabeca(NULL, $3); free($3); }
+        | RESCUE lista_classes SETA_HASH IDENTIFICADOR
+            { $$ = montar_cabeca($2, $4); free($2); free($4); }
+        ;
+
+    lista_classes
+        : CONSTANTE
+            { $$ = $1; }
+        | lista_classes VIRGULA CONSTANTE
+            { $$ = formatar("%s,%s", $1, $3); free($1); free($3); }
         ;
 
     alternativa
