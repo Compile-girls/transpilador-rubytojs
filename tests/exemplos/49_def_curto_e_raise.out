@@ -1,0 +1,10 @@
+0
+5
+7
+10
+ArgumentError: falhou de propósito
+RuntimeError: sem implementação
+chave
+5: baixa
+50: média
+500: alta

@@ -1,0 +1,27 @@
+Base a e x
+Base(a)
+[Filho, Base, Comparable]
+Base
+true
+true
+Base(a)
+["a", "b"]
+Base(b)
+true
+[Servico] oi
+true
+Olá, Lia
+2
+["a", "b"]
+ligando luz
+true
+false
+NoMethodError
+[1, 2, 3]
+[4, 2, 3]
+true
+3
+[[3, 0], [1, 1], [2, 2]]
+[6, 2]
+3
+6
