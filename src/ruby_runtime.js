@@ -719,8 +719,23 @@ function rbVezes(n, fn) {
 Object.assign(rbMetodos, { times: rbVezes, wait: (t) => t.wait() });
 
 // ---- Issue 22: Ractors ----
+// Ractors não compartilham memória: os argumentos chegam como cópia (Array e Hash,
+// até o fundo). Outros objetos seguem como estão.
+function _copiaRactor(v) {
+  if (Array.isArray(v)) return v.map(_copiaRactor);
+  if (v instanceof RbHash) {
+    const h = new RbHash(v.padrao);
+    h.proc = v.proc;
+    v.entries().forEach(([k, x]) => h.set(k, _copiaRactor(x)));
+    return h;
+  }
+  return v;
+}
 class RbRactor {
-  constructor(fn, ...args) { this.promessa = (async () => fn(...args))(); }
+  constructor(fn, ...args) {
+    const copias = args.map(_copiaRactor);
+    this.promessa = (async () => fn(...copias))();
+  }
   async value() { const v = await this.promessa; return v === undefined ? null : v; }
 }
 
