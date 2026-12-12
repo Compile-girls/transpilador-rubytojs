@@ -1,17 +1,19 @@
+
 #!/bin/bash
 
-# Executa os 18 exemplos originais da disciplina:
-# Ruby -> JavaScript -> Node.js
+# Executa e compara os 18 exemplos originais da disciplina.
 #
 # Uso:
 #   bash tests/run_origem.sh
 #   bash tests/run_origem.sh --interativo
 #   bash tests/run_origem.sh --arquivo condicionais
-#   bash tests/run_origem.sh --arquivo condicionais --interativo
+#   bash tests/run_origem.sh --comparar
+#   bash tests/run_origem.sh --comparar --arquivo condicionais
 
 raiz=$(cd "$(dirname "$0")/.." && pwd)
 
 interativo=false
+comparar=false
 arquivo=""
 
 exemplos=(
@@ -40,13 +42,18 @@ uso() {
     echo "  bash tests/run_origem.sh"
     echo "  bash tests/run_origem.sh --interativo"
     echo "  bash tests/run_origem.sh --arquivo NOME"
-    echo "  bash tests/run_origem.sh --arquivo NOME --interativo"
+    echo "  bash tests/run_origem.sh --comparar"
+    echo "  bash tests/run_origem.sh --comparar --arquivo NOME"
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --interativo)
             interativo=true
+            shift
+            ;;
+        --comparar)
+            comparar=true
             shift
             ;;
         --arquivo)
@@ -69,6 +76,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "$interativo" == true && "$comparar" == true ]]; then
+    echo "Erro: não é possível combinar --interativo e --comparar."
+    exit 1
+fi
 
 if [[ -n "$arquivo" ]]; then
     encontrado=false
@@ -94,6 +106,18 @@ if ! command -v node >/dev/null 2>&1; then
     exit 1
 fi
 
+if [[ "$comparar" == true ]]; then
+    if ! command -v ruby >/dev/null 2>&1; then
+        echo "Erro: Ruby não encontrado."
+        exit 1
+    fi
+
+    if ! command -v timeout >/dev/null 2>&1; then
+        echo "Erro: comando timeout não encontrado."
+        exit 1
+    fi
+fi
+
 echo "Compilando o transpilador..."
 
 if ! (
@@ -112,17 +136,33 @@ mkdir -p "$pasta_saida"
 total=${#exemplos[@]}
 sucessos=0
 falhas=0
+equivalentes=0
+diferentes=0
+nao_comparaveis=0
+
+temporaria=""
+
+if [[ "$comparar" == true ]]; then
+    temporaria=$(mktemp -d)
+    trap 'rm -rf "$temporaria"' EXIT
+fi
 
 echo
 echo "======================================"
 echo " TESTES DOS EXEMPLOS ORIGINAIS"
 echo "======================================"
 echo "Quantidade: $total"
-if [[ "$interativo" == true ]]; then
+
+if [[ "$comparar" == true ]]; then
+    echo "Modo: comparação Ruby x JavaScript"
+    echo "Ruby: $(ruby --version)"
+    echo "Node: $(node --version)"
+elif [[ "$interativo" == true ]]; then
     echo "Modo: interativo"
 else
     echo "Modo: respostas predefinidas"
 fi
+
 echo
 
 for nome in "${exemplos[@]}"; do
@@ -144,11 +184,83 @@ for nome in "${exemplos[@]}"; do
     if ! "$raiz/src/ruby2js" "$rb" "$js"; then
         echo "FALHOU: erro ao transpilar."
         falhas=$((falhas + 1))
+
+        if [[ "$comparar" == true ]]; then
+            nao_comparaveis=$((nao_comparaveis + 1))
+        fi
+
         continue
     fi
 
-    if [[ "$interativo" == true ]]; then
+    if [[ "$comparar" == true ]]; then
+
+        ruby_out="$temporaria/${nome}_ruby.txt"
+        node_out="$temporaria/${nome}_node.txt"
+        ruby_err="$temporaria/${nome}_ruby.err"
+        node_err="$temporaria/${nome}_node.err"
+
+        # Verifica se o programa necessita de entrada.
+        if grep -Eq 'gets|STDIN|readline|readlines' "$rb"; then
+            if [[ ! -f "$entrada" ]]; then
+                echo "NAO COMPARAVEL: arquivo de entrada não encontrado."
+                nao_comparaveis=$((nao_comparaveis + 1))
+                continue
+            fi
+        else
+            entrada="/dev/null"
+        fi
+
+        # Executa o programa original em Ruby.
+        if timeout 30s ruby "$rb" < "$entrada" \
+            > "$ruby_out" 2> "$ruby_err"; then
+            status_ruby=0
+        else
+            status_ruby=$?
+        fi
+
+        # Executa o programa transpilado em JavaScript.
+        if timeout 30s node "$js" < "$entrada" \
+            > "$node_out" 2> "$node_err"; then
+            status_node=0
+        else
+            status_node=$?
+        fi
+
+        # Uma execução com erro não é considerada equivalente.
+        if [[ "$status_ruby" -ne 0 || "$status_node" -ne 0 ]]; then
+            echo "NAO COMPARAVEL: erro ou timeout na execução."
+            echo "Código de saída Ruby: $status_ruby"
+            echo "Código de saída Node: $status_node"
+
+            if [[ -s "$ruby_err" ]]; then
+                echo "Erro Ruby:"
+                cat "$ruby_err"
+            fi
+
+            if [[ -s "$node_err" ]]; then
+                echo "Erro JavaScript:"
+                cat "$node_err"
+            fi
+
+            nao_comparaveis=$((nao_comparaveis + 1))
+            continue
+        fi
+
+        # Compara as saídas das duas linguagens.
+        if diff -q "$ruby_out" "$node_out" >/dev/null; then
+            echo "EQUIVALENTE: as saídas são iguais."
+            equivalentes=$((equivalentes + 1))
+        else
+            echo "DIFERENTE: as saídas não correspondem."
+            echo
+            diff -u "$ruby_out" "$node_out" || true
+            diferentes=$((diferentes + 1))
+        fi
+
+    elif [[ "$interativo" == true ]]; then
+
         echo "Execute e responda às perguntas, se houver:"
+
         if node "$js"; then
             echo "OK: $nome"
             sucessos=$((sucessos + 1))
@@ -156,7 +268,9 @@ for nome in "${exemplos[@]}"; do
             echo "FALHOU: erro na execução JavaScript."
             falhas=$((falhas + 1))
         fi
+
     else
+
         if [[ -f "$entrada" ]]; then
             echo "Entrada: respostas predefinidas"
         else
@@ -173,6 +287,7 @@ for nome in "${exemplos[@]}"; do
             echo "FALHOU: erro na execução JavaScript."
             falhas=$((falhas + 1))
         fi
+
     fi
 
     echo
@@ -181,14 +296,25 @@ done
 echo "======================================"
 echo " RESULTADO FINAL"
 echo "======================================"
-echo "Total:    $total"
-echo "Sucessos: $sucessos"
-echo "Falhas:   $falhas"
+echo "Total: $total"
 
-if [[ "$falhas" -eq 0 ]]; then
-    echo "Todos os exemplos foram executados com sucesso!"
-    exit 0
+if [[ "$comparar" == true ]]; then
+    echo "Equivalentes:      $equivalentes"
+    echo "Diferentes:        $diferentes"
+    echo "Não comparáveis:   $nao_comparaveis"
+    echo "======================================"
+
+    if [[ "$diferentes" -gt 0 || "$nao_comparaveis" -gt 0 ]]; then
+        exit 1
+    fi
 else
-    echo "Alguns exemplos apresentaram falhas."
-    exit 1
+    echo "Sucessos: $sucessos"
+    echo "Falhas:   $falhas"
+    echo "======================================"
+
+    if [[ "$falhas" -gt 0 ]]; then
+        exit 1
+    fi
 fi
+
+exit 0
