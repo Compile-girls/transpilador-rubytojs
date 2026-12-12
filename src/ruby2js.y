@@ -1065,6 +1065,7 @@ char *gerar_async(const char *bloco);                                    /* issu
 char *gerar_tarefa(const char *alvo, const char *bloco);
 char *gerar_wait(const char *alvo, int lista);
 char *gerar_constante_com_bloco(const char *nome, const char *bloco);
+char *gerar_ractor(const char *args, const char *bloco);                 /* issue 22 */
 
 /* (adiantado pela issue 5, para .class e .inspect) alvo.nome(args)
  * Chamada em objeto é sempre chamada de método, com ou sem parênteses:
@@ -1134,6 +1135,10 @@ char *gerar_chamada_bloco(
     /* (issue 19) Thread.new(a) do |x| ... end */
     if (strcmp(alvo, "Thread") == 0 && strcmp(nome, "new") == 0)
         return gerar_thread(args, bloco);
+
+    /* (issue 22) Ractor.new(a) do |x| ... end */
+    if (strcmp(alvo, "Ractor") == 0 && strcmp(nome, "new") == 0)
+        return gerar_ractor(args, bloco);
 
     /* (issue 21) parent.async do |tarefa| ... end */
     if (usou_async && strcmp(nome, "async") == 0 && !args)
@@ -2364,8 +2369,26 @@ char *gerar_constante_com_bloco(const char *nome, const char *bloco) {
     return gerar_chamada_funcao_bloco(nome, NULL, bloco);
 }
 
-/* Issue 22 */
-char *gerar_ractor(void) { return NULL; }
+/* ---- Issue 22: Ractors ----
+ *
+ *   Ractor.new(n) do |x| ... end   ->  new RbRactor((x) => { ... }, n)
+ *   ractor.value                   ->  (await rbChamar(ractor, 'value'))
+ *   ractors.map(&:value)           ->  (await Promise.all(rbChamar(ractors, 'map', ...)))
+ *
+ * É o mesmo caminho do Thread (issue 19): o Ractor começa a rodar na criação e o
+ * value espera o resultado. O bloco vira async se usa await (um sleep dentro
+ * dele). Os argumentos entram no bloco como parâmetros; como no Ruby, o
+ * RbRactor recebe uma cópia deles. O value (Ruby 3.5 ou mais novo) é tratado
+ * como o value do Thread: gerar_chamada_metodo já espera quando usou_thread. */
+
+/* Ractor.new(args) do |x| ... end (bloco já gerado; args NULL = sem argumentos) */
+char *gerar_ractor(const char *args, const char *bloco) {
+    usou_thread = 1;   /* faz o .value esperar (gerar_value) */
+    char *fn = strstr(bloco, "await ") ? funcao_async(bloco) : strdup(bloco);
+    char *r = formatar("new RbRactor(%s%s%s)", fn, args ? ", " : "", args ? args : "");
+    free(fn);
+    return r;
+}
 
 /* Issue 23 */
 char *gerar_global(void) { return NULL; }
@@ -3428,7 +3451,8 @@ constante_com_escopo
  * gerar_tarefa e gerar_wait). */
 
 /* ---- Issue 22: Ractors ----
- * regras: reutiliza chamada e bloco */
+ * Sem regra nova: Ractor.new(a) do |x| ... end e ractor.value são chamada e bloco
+ * comuns (gerar_chamada_bloco chama gerar_ractor; o value é o do Thread). */
 
 /* ---- Issue 23: Referências e escopos ----
  * regras: variavel */
