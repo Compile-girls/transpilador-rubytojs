@@ -1,8 +1,8 @@
 /* ruby2js.y: gramática Bison do transpilador Ruby -> JavaScript
  *
  * Seções do arquivo (procure por "Issue N" para achar a de cada issue):
- *   1. FUNÇÕES EM C   issue 1 pronta; as outras são stubs para trocar
- *   2. TOKENS         os 88 tokens, agrupados por issue
+ *   1. FUNÇÕES EM C   a geração do JavaScript, em funções agrupadas por issue
+ *   2. TOKENS         os tokens, agrupados por issue
  *   3. REGRAS         uma seção por issue
  *   4. EPÍLOGO        yyerror e main
  *
@@ -23,6 +23,8 @@ void yyerror(const char *mensagem);
 
 static FILE *saida = NULL;   /* arquivo .js de saída (aberto em main) */
 static int usa_temporario = 0;   /* o programa tem && ou || (issue 6) */
+static int usou_retry = 0;       /* retry dentro de um rescue: o begin vira um laço (issue 29) */
+static int n_tentar = 0;
 static char **globais = NULL;    /* as $globais usadas, declaradas no começo (issue 23) */
 static int n_globais = 0;
 static int nivel_resgate = 0;    /* quantos rescue estão abertos agora (issue 26) */
@@ -91,9 +93,6 @@ void emitir_programa(const char *corpo) {
     free(indentado);
 }
 
-/* ---- Issues 2 a 23: stubs ----
- * Troque o corpo e ajuste a assinatura na issue correspondente. */
-
 /* ---- Issue 2: strings e saída ---- */
 
 /* escapa texto cru para dentro de uma template literal JS (`...`) */
@@ -144,7 +143,10 @@ char *gerar_interpolacao(const char *expr) {
  *   200.0  -> rbFloat(200.0)   decimal vira RbFloat, que imprime "200.0"
  * Limite: inteiro acima de 2**53 perde precisão (o Ruby tem inteiro sem limite). */
 char *gerar_numero(const char *texto, int decimal) {
-    return decimal ? formatar("rbFloat(%s)", texto) : strdup(texto);
+    if (decimal) return formatar("rbFloat(%s)", texto);
+    /* issue 29: inteiro acima de 2**53 vira BigInt (o runtime soma, multiplica... sem perder dígitos) */
+    if (strlen(texto) > 15) return formatar("rbBig(%sn)", texto);
+    return strdup(texto);
 }
 
 /* Todo operador vira chamada de função do runtime. Assim Integer x Float,
@@ -303,6 +305,7 @@ char *fechar_bloco_js(void) {
  * Ganham um _ no fim: var -> var_ */
 static char *nome_js(const char *nome) {
     if (strcmp(nome, "TypeError") == 0) return strdup("RbTypeError");   /* issue 26: não o do JS */
+    if (strcmp(nome, "Math") == 0) return strdup("RbMath");             /* issue 29: Math.sqrt devolve Float */
     static const char *reservadas[] = {
         "var", "new", "function", "delete", "typeof", "void", "this", "null",
         "undefined", "default", "switch", "const", "let", "static", "export",
@@ -327,12 +330,53 @@ typedef struct {
     int    n_constantes;
     char **vars;             /* @@total, sem o @@ (issue 23) */
     int    n_vars;
+    /* issue 29: módulos, visibilidade, reabrir e aninhar */
+    int    modulo;           /* module, e não class */
+    int    modo;             /* o que os próximos def são: 0 public, 1 private, 2 protected */
+    int    module_function;  /* depois de module_function */
+    char **privados;   int n_privados;
+    char **protegidos; int n_protegidos;
+    char  *pos;              /* comandos depois da declaração: include, extend, alias, define_method */
+    char  *js_nome;          /* nome no JS de uma classe reaberta (Foo$r1), ou NULL */
+    int    reaberta;         /* 0 nova, 1 reabertura de classe do programa, 2 de classe embutida */
+    int    pai;              /* classe ou módulo onde esta foi declarada, ou -1 */
+    char  *aninhadas;        /* JS das classes declaradas dentro desta (saem antes dela) */
 } Classe;
 
 #define MAX_CLASSES 64
 static Classe classes[MAX_CLASSES];
 static int    n_classes = 0;
 static int    classe_atual = -1;    /* índice em classes; -1 fora de class ... end */
+
+/* anexa texto ao fim de um char * guardado (dono do ponteiro) */
+static void anexar(char **destino, const char *texto) {
+    char *novo = juntar(*destino ? *destino : "", texto);
+    free(*destino);
+    *destino = novo;
+}
+
+static void tirar_nome(char ***lista, int *n, const char *nome) {
+    for (int i = 0; i < *n; i++)
+        if (strcmp((*lista)[i], nome) == 0) {
+            free((*lista)[i]);
+            (*lista)[i] = (*lista)[*n - 1];
+            (*n)--;
+            return;
+        }
+}
+
+/* private/protected/public de um método: vale o último que foi dito (issue 29) */
+static void marcar_visibilidade(Classe *c, const char *nome, int modo) {
+    tirar_nome(&c->privados, &c->n_privados, nome);
+    tirar_nome(&c->protegidos, &c->n_protegidos, nome);
+    if (modo == 1) lista_add(&c->privados, &c->n_privados, nome);
+    else if (modo == 2) lista_add(&c->protegidos, &c->n_protegidos, nome);
+}
+
+static char *ultimo_def_nome = NULL;   /* nome do último def da classe (private def nome, issue 29) */
+static int em_singleton = 0;           /* dentro de class << self: os def são static (issue 29) */
+static int usa_visibilidade = 0;       /* o programa tem private ou protected: chamadas com objeto passam por rbChamarEx (issue 29) */
+static Classe *classe_corrente(void) { return classe_atual >= 0 ? &classes[classe_atual] : NULL; }
 
 static Classe *achar_classe(const char *nome) {
     for (int i = 0; i < n_classes; i++)
@@ -436,23 +480,52 @@ char *gerar_atribuicao(const char *nome, const char *expr) {
  * Usa as funções do runtime para somar texto, decimal e vetor como no Ruby.
  * Se o nome ainda não existe, o Ruby também dá erro (nil não soma): aqui
  * sai "let nome = rbSomarOp(null, expr)" e o runtime lança o erro. */
+/* (issue 29) o novo valor de "x op= expr", sendo "atual" o texto que lê x:
+ *   + - * / % **   ->  rbSomarOp(x, e), rbSubtrairOp, rbMultiplicar, rbDividir, rbResto, rbPotencia
+ *   ||              ->  x só muda se for nil ou false (e não é avaliado se já tem valor)
+ *   &&              ->  x só muda se já tiver valor */
+static char *conta_composta(const char *op, const char *atual, const char *expr) {
+    const char *f = NULL;
+    if      (strcmp(op, "+") == 0)  f = "rbSomarOp";
+    else if (strcmp(op, "-") == 0)  f = "rbSubtrairOp";
+    else if (strcmp(op, "*") == 0)  f = "rbMultiplicar";
+    else if (strcmp(op, "/") == 0)  f = "rbDividir";
+    else if (strcmp(op, "%") == 0)  f = "rbResto";
+    else if (strcmp(op, "**") == 0) f = "rbPotencia";
+    if (f) return formatar("%s(%s, %s)", f, atual, expr);
+    if (strcmp(op, "||") == 0)
+        return formatar("(rbVerdadeiro(%s) ? %s : %s)", atual, atual, expr);
+    return formatar("(rbVerdadeiro(%s) ? %s : %s)", atual, expr, atual);   /* && */
+}
+
+/* nome op= expr  ->  nome = conta(nome, expr)
+ * Usa as funções do runtime para somar texto, decimal e vetor como no Ruby.
+ * Se o nome ainda não existe, o Ruby também dá erro (nil não soma): aqui
+ * sai "let nome = rbSomarOp(null, expr)" e o runtime lança o erro.
+ * x ||= v com x nunca definido é só x = v. */
 char *gerar_atribuicao_composta(const char *nome, const char *op, const char *expr) {
-    const char *funcao = strcmp(op, "+") == 0 ? "rbSomarOp" : "rbSubtrairOp";
     if (nome[0] == '@' || nome[0] == '$') {   /* (issue 13) @x += expr  ->  this._x = rbSomarOp(this._x, expr)
                                                * (issue 23) $x e @@x, igual */
         char *v = variavel_especial(nome);
-        char *i = formatar("%s = %s(%s, %s)", v, funcao, v, expr);
-        free(v);
+        char *c = conta_composta(op, v, expr);
+        char *i = formatar("%s = %s", v, c);
+        free(c); free(v);
         return i;
     }
     char *js = nome_js(nome);
     char *r;
     if (variavel_declarada(nome)) {
-        r = formatar("%s = %s(%s, %s)", js, funcao, js, expr);
+        char *c = conta_composta(op, js, expr);
+        r = formatar("%s = %s", js, c);
+        free(c);
+    } else if (strcmp(op, "||") == 0) {
+        r = gerar_atribuicao(nome, expr);
+    } else if (strcmp(op, "&&") == 0) {
+        r = gerar_atribuicao(nome, "null");
     } else {
-        char *valor = formatar("%s(null, %s)", funcao, expr);
-        r = gerar_atribuicao(nome, valor);
-        free(valor);
+        char *c = conta_composta(op, "null", expr);
+        r = gerar_atribuicao(nome, c);
+        free(c);
     }
     free(js);
     return r;
@@ -494,7 +567,10 @@ char *gerar_comparacao(const char *op, const char *esq, const char *dir) {
         free(a); free(b);
         return r;
     }
-    return formatar("(%s %s %s)", esq, op, dir);
+    /* issue 29: < > <= >= pelo runtime: texto, objeto com <=> e erro (comparison of X with Y failed) */
+    const char *f = strcmp(op, "<") == 0 ? "rbMenor" : strcmp(op, ">") == 0 ? "rbMaior"
+                  : strcmp(op, "<=") == 0 ? "rbMenorIgual" : "rbMaiorIgual";
+    return formatar("%s(%s, %s)", f, esq, dir);
 }
 
 /* && e || devolvem um dos operandos (não true/false) e só avaliam o da direita
@@ -527,6 +603,7 @@ typedef struct Trecho {
     char *valor;     /* o mesmo (último) comando como expressão */
     int   eh_if;     /* é uma cadeia if/else? então no else sai "else if" */
     char *retorno;   /* (issue 11) o comando com "return" na última instrução; NULL = derivar do valor */
+    int   eh_begin;  /* (issue 29) begin ... end sem rescue: com while/until no fim é do-while */
 } Trecho;
 
 /* "let" de variáveis criadas dentro de if/case: saem antes do comando */
@@ -692,8 +769,17 @@ Trecho *gerar_unless(const char *cond, Trecho *entao, Trecho *senao) {
     return t;
 }
 
+/* (issue 29) case com valor ou sem valor: o when de um case sem valor é uma condição */
+static int pilha_case[64];
+static int topo_case = 0;
+static void entrar_case(int com_valor) { if (topo_case < 64) pilha_case[topo_case++] = com_valor; }
+static void sair_case(void) { if (topo_case > 0) topo_case--; }
+
 /* um padrão de "when": rbCasa(padrao, rb$caso), ligado aos anteriores por || */
 char *gerar_padrao(const char *anteriores, const char *padrao) {
+    if (topo_case > 0 && !pilha_case[topo_case - 1])
+        return anteriores ? formatar("%s || rbVerdadeiro(%s)", anteriores, padrao)
+                          : formatar("rbVerdadeiro(%s)", padrao);
     char *p = classe_embutida(padrao);
     char *r = anteriores ? formatar("%s || rbCasa(%s, rb$caso)", anteriores, p)
                          : formatar("rbCasa(%s, rb$caso)", p);
@@ -739,6 +825,21 @@ Trecho *gerar_modificador(Trecho *instrucao, int negado, const char *cond) {
         instrucao->valor = valor;
     }
     return negado ? gerar_unless(cond, instrucao, NULL) : gerar_if(cond, instrucao, NULL);
+}
+
+/* (issue 29) instrucao while cond / instrucao until cond; begin ... end while cond executa
+ * o corpo uma vez antes de testar (do-while). O corpo é uma instrução só: sem break/next. */
+Trecho *gerar_laco_modificador(Trecho *instrucao, int ate, const char *cond) {
+    char *c = formatar(ate ? "!rbVerdadeiro(%s)" : "rbVerdadeiro(%s)", cond);
+    char *corpo = como_comandos(instrucao);
+    char *ind = indentar(corpo);
+    char *cmd = instrucao->eh_begin ? formatar("do {\n%s} while (%s);\n", ind, c)
+                                    : formatar("while (%s) {\n%s}\n", c, ind);
+    Trecho *t = novo_trecho(cmd, strdup("null"));
+    t->retorno = formatar("%sreturn null;\n", cmd);
+    free(c); free(corpo); free(ind);
+    liberar_trecho(instrucao);
+    return t;
 }
 
 /* fim de um comando da lista: se não há if/case/while aberto, os "let"
@@ -881,7 +982,7 @@ char *gerar_for(const char *nome, const char *colecao, Trecho *corpo) {
     char *ind_miolo = indentar(miolo);
 
     char *r = formatar(
-        "rbLoop%u: for (let %s of %s) {\n%s}\n",
+        "rbLoop%u: for (%s of %s) {\n%s}\n",
         id, js, colecao, ind_miolo
     );
 
@@ -893,6 +994,21 @@ char *gerar_for(const char *nome, const char *colecao, Trecho *corpo) {
     liberar_trecho(corpo);
 
     return r;
+}
+char *gerar_break(void);
+char *gerar_next(void);
+/* break valor / next valor (issue 29): no bloco o valor vira o resultado do método (break) ou da volta (next);
+ * no while, for e loop de instrução o valor é descartado */
+char *gerar_break_valor(const char *valor) {
+    Contexto *ctx = contexto_atual();
+    if (ctx && ctx->tipo == CONTEXTO_BLOCO) return formatar("throw rbBreakCom(%s);", valor);
+    if (ctx && ctx->tipo == CONTEXTO_LAMBDA) return formatar("return %s;", valor);
+    return gerar_break();
+}
+char *gerar_next_valor(const char *valor) {
+    Contexto *ctx = contexto_atual();
+    if (ctx && (ctx->tipo == CONTEXTO_BLOCO || ctx->tipo == CONTEXTO_LAMBDA)) return formatar("return %s;", valor);
+    return gerar_next();
 }
 char *gerar_break(void) {
     Contexto *ctx = contexto_atual();
@@ -941,13 +1057,19 @@ char *gerar_redo(void) {
 }
 
 static void declarar_parametros_bloco(const char *lista) {
+    /* a lista é JS: "a, [b, c], ...resto" (issue 29); cada nome vira variável */
     if (!lista || !*lista) return;
-    char *copia = strdup(lista), *save = NULL;
-    for (char *p = strtok_r(copia, ",", &save); p; p = strtok_r(NULL, ",", &save)) {
-        while (*p == ' ') p++;
-        if (*p) declarar_variavel(p);
+    for (const char *p = lista; *p; ) {
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char *ini = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            char *nome = strndup(ini, (size_t)(p - ini));
+            declarar_variavel(nome);
+            free(nome);
+        } else {
+            p++;
+        }
     }
-    free(copia);
 }
 /* (issue 11) "locais" são os let das variáveis criadas dentro de if/while do
  * corpo: ficam no começo da função, e não fora do bloco */
@@ -982,6 +1104,20 @@ char *gerar_bloco(const char *parametros, Trecho *corpo, const char *locais) {
 /* [a, b, c] -> [a, b, c]   (elementos NULL = vetor vazio) */
 char *gerar_vetor(const char *elementos) {
     return formatar("[%s]", elementos ? elementos : "");
+}
+
+/* %i[a b c] -> [rbSimbolo('a'), rbSimbolo('b'), rbSimbolo('c')] (issue 29) */
+char *gerar_lista_simbolos(const char *texto) {
+    char *r = strdup(""), *copia = strdup(texto), *save = NULL;
+    for (char *p = strtok_r(copia, " \t\r\n", &save); p; p = strtok_r(NULL, " \t\r\n", &save)) {
+        char *s = gerar_simbolo(p);
+        char *novo = formatar("%s%s%s", r, *r ? ", " : "", s);
+        free(s); free(r);
+        r = novo;
+    }
+    char *v = gerar_vetor(r);
+    free(r); free(copia);
+    return v;
 }
 
 /* %w[a b c] -> [`a`, `b`, `c`]: o texto vem do léxico sem %w e sem os delimitadores */
@@ -1022,12 +1158,99 @@ char *gerar_indexacao(const char *obj, const char *indice) {
 char *gerar_atribuicao_indice(const char *obj, const char *indice, const char *op, const char *valor) {
     if (strcmp(op, "=") == 0)
         return formatar("rbDefinirIndice(%s, %s, %s)", obj, indice, valor);
-    return formatar("rbDefinirIndice(%s, %s, %s(rbIndice(%s, %s), %s))", obj, indice,
-                    strcmp(op, "+") == 0 ? "rbSomarOp" : "rbSubtrairOp", obj, indice, valor);
+    char *atual = formatar("rbIndice(%s, %s)", obj, indice);
+    char *c = conta_composta(op, atual, valor);   /* issue 29: * / % ** || && também */
+    char *r = formatar("rbDefinirIndice(%s, %s, %s)", obj, indice, c);
+    free(atual); free(c);
+    return r;
+}
+
+/* (issue 29) objeto.nome = v  ->  rbAtribuirAttr(objeto, 'nome', v): chama o método nome=
+ * (attr_accessor, attr_writer ou def nome=(v)) e devolve v, como o Ruby.
+ * objeto.nome += 1, ||= etc. leem com nome e gravam com nome= */
+char *gerar_atribuicao_attr(const char *obj, const char *nome, const char *op, const char *valor) {
+    if (nome[0] == '\001') nome++;
+    if (strcmp(op, "=") == 0)
+        return formatar("rbAtribuirAttr(%s, '%s', %s)", obj, nome, valor);
+    char *atual = formatar("rbChamar(%s, '%s')", obj, nome);
+    char *c = conta_composta(op, atual, valor);
+    char *r = formatar("rbAtribuirAttr(%s, '%s', %s)", obj, nome, c);
+    free(atual); free(c);
+    return r;
+}
+
+/* (issue 29) a, b = b, a   a, *resto = lista   x, y = ponto
+ * "destinos" vem da gramática: itens separados por \3, cada um "V nome", "I obj \2 indice" ou
+ * "A obj \2 nome", com * na frente do que recebe o resto. A direita é avaliada antes de
+ * qualquer atribuição, numa constante (rb$m1), e cada destino pega a sua parte. */
+static unsigned contador_multipla = 0;
+
+static char *atribuir_destino(const char *dest, const char *valor) {
+    if (dest[0] == 'V') return gerar_atribuicao(dest + 1, valor);
+    char *copia = strdup(dest + 1);
+    char *sep = strchr(copia, '\2');
+    *sep = '\0';
+    char *r = dest[0] == 'I' ? gerar_atribuicao_indice(copia, sep + 1, "=", valor)
+                              : gerar_atribuicao_attr(copia, sep + 1, "=", valor);
+    free(copia);
+    return r;
+}
+
+Trecho *gerar_atribuicao_multipla(const char *destinos, const char *direita, int unico) {
+    char *temp = formatar("rb$m%u", ++contador_multipla);
+    char *fonte = unico ? formatar("rbDesempacotar(%s)", direita) : formatar("[%s]", direita);
+    char *antes = formatar("const %s = %s;\n", temp, fonte);
+    free(fonte);
+
+    char *copia = strdup(destinos);
+    char *itens[64];
+    int n = 0, splat = -1;
+    for (char *p = copia; n < 64; ) {
+        itens[n] = p;
+        if (p[0] == '*') { splat = n; itens[n] = p + 1; }
+        n++;
+        char *fim = strchr(p, '\3');
+        if (!fim) break;
+        *fim = '\0';
+        p = fim + 1;
+    }
+    for (int i = 0; i < n; i++) {
+        char *valor;
+        if (splat < 0 || i < splat)
+            valor = formatar("(%s[%d] ?? null)", temp, i);
+        else if (i == splat)
+            valor = formatar("%s.slice(%d, Math.max(%d, %s.length - %d))", temp, i, i, temp, n - i - 1);
+        else
+            valor = formatar("(%s[Math.max(%d, %s.length - %d) + %d] ?? null)", temp, splat, temp, n - splat - 1, i - splat - 1);
+        char *comando = atribuir_destino(itens[i], valor);
+        char *linha = formatar("%s%s;\n", antes, comando);
+        free(antes); free(comando); free(valor);
+        antes = linha;
+    }
+    free(copia);
+
+    Trecho *t = novo_trecho(strdup(""), temp);   /* o valor de a, b = 1, 2 é o vetor [1, 2] */
+    free(t->antes);
+    t->antes = antes;
+    return t;
 }
 
 /* lista << v -> rbInserir(lista, v)   (devolve a própria lista: a << 1 << 2 funciona) */
+/* (issue 29) o texto é um nome que se pode reatribuir: variável local ou @x (não constante nem $x) */
+static int alvo_regravavel(const char *t) {
+    if (strncmp(t, "this._", 6) == 0) t += 6;
+    else if (!(islower((unsigned char)t[0]) || t[0] == '_')) return 0;
+    if (!*t) return 0;
+    for (; *t; t++) if (!(isalnum((unsigned char)*t) || *t == '_')) return 0;
+    return 1;
+}
+
+/* No Ruby a string é um objeto que muda no lugar; aqui ela é um valor do JS, que não muda.
+ * Por isso s << x vira s = rbInserir(s, x): vale quando s é uma variável (ou @x); uma
+ * string passada a outro método e alterada lá dentro não muda a de quem chamou. */
 char *gerar_insercao(const char *alvo, const char *valor) {
+    if (alvo_regravavel(alvo))
+        return formatar("(%s = rbInserir(%s, %s))", alvo, alvo, valor);
     return formatar("rbInserir(%s, %s)", alvo, valor);
 }
 
@@ -1123,7 +1346,7 @@ char *gerar_ractor(const char *args, const char *bloco);                 /* issu
  *   obj.nome  e  obj.nome()  ->  rbChamar(obj, 'nome')
  * O runtime escolhe entre o método do objeto e a tabela rbMetodos.
  * args NULL = sem argumentos. */
-char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args) {
+static char *chamada_metodo_normal(const char *alvo, const char *nome, const char *args) {
     /* (issue 9) Hash.new e Hash.new(0): hash vazio, com valor padrão se houver */
     if (strcmp(alvo, "Hash") == 0 && strcmp(nome, "new") == 0)
         return formatar("new RbHash(%s)", args ? args : "");
@@ -1163,10 +1386,37 @@ char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args)
      * objeto com método call também vale. */
     if (strcmp(nome, "call") == 0 && eh_nome_simples(alvo))
         return gerar_chamada_callback(alvo, args);
-    char *r = args ? formatar("rbChamar(%s, '%s', %s)", alvo, nome, args)
-                   : formatar("rbChamar(%s, '%s')", alvo, nome);
+    /* issue 29: com private/protected no programa, a chamada com objeto confere a visibilidade
+     * (rbChamarEx(this, ...): o this é quem chama; self.x e as chamadas sem objeto passam direto) */
+    const char *chamar = (usa_visibilidade && strcmp(alvo, "this") != 0) ? "rbChamarEx(this, " : "rbChamar(";
+    char *r = args ? formatar("%s%s, '%s', %s)", chamar, alvo, nome, args)
+                   : formatar("%s%s, '%s')", chamar, alvo, nome);
     return metodo_async(nome) ? esperar(r) : r;   /* (issue 19) def async */
 }
+/* (issue 29) métodos que mudam a string no lugar: o JS não muda strings, então o resultado
+ * volta para a variável: s.upcase! vira s = rbMutar(s, 'upcase!') */
+static int muda_texto(const char *nome) {
+    static const char *nomes[] = { "upcase!", "downcase!", "capitalize!", "swapcase!", "reverse!",
+        "strip!", "lstrip!", "rstrip!", "chomp!", "chop!", "squeeze!", "gsub!", "sub!", "succ!",
+        "next!", "tr!", "delete!", "concat", "prepend", "replace", "insert", "clear", NULL };
+    for (int i = 0; nomes[i]; i++) if (strcmp(nome, nomes[i]) == 0) return 1;
+    return 0;
+}
+
+/* alvo.nome(args) e alvo&.nome(args): depois de &. o nome vem com \001 na frente e a chamada
+ * só acontece se o alvo não for nil (o resultado é nil nesse caso) */
+char *gerar_chamada_metodo(const char *alvo, const char *nome, const char *args) {
+    if (nome[0] == '\001') {
+        char *interno = chamada_metodo_normal("rb$s", nome + 1, args);
+        char *r = formatar("rbSeguro(%s, (rb$s) => %s)", alvo, interno);
+        free(interno);
+        return r;
+    }
+    if (muda_texto(nome) && alvo_regravavel(alvo))
+        return formatar("(%s = rbMutar(%s, '%s'%s%s))", alvo, alvo, nome, args ? ", " : "", args ? args : "");
+    return chamada_metodo_normal(alvo, nome, args);
+}
+
 /* Chamada de função sem objeto: format(...), foo(1, 2)... (definida na issue 11) */
 char *gerar_chamada_funcao(const char *nome, const char *args);
 
@@ -1248,7 +1498,7 @@ static char *gerar_bloco_async(const char *alvo, const char *nome, const char *a
 
 /* alvo.nome do ... end  e  alvo.nome { ... }   (bloco já gerado como function)
  * each vira rbCada; Hash.new { |h, k| ... } vira rbHashComPadrao (issue 9) */
-char *gerar_chamada_bloco(
+static char *chamada_bloco_normal(
     const char *alvo,
     const char *nome,
     const char *args,
@@ -1288,9 +1538,21 @@ char *gerar_chamada_bloco(
     if (iterador_async(nome) && await_proprio(bloco))
         return gerar_bloco_async(alvo, nome, args, bloco);
 
-    char *r = args ? formatar("rbChamar(%s, '%s', %s, %s)", alvo, nome, args, bloco)
-                   : formatar("rbChamar(%s, '%s', %s)", alvo, nome, bloco);
+    const char *chamar = (usa_visibilidade && strcmp(alvo, "this") != 0) ? "rbChamarEx(this, " : "rbChamar(";
+    char *r = args ? formatar("%s%s, '%s', %s, %s)", chamar, alvo, nome, args, bloco)
+                   : formatar("%s%s, '%s', %s)", chamar, alvo, nome, bloco);
     return metodo_async(nome) ? esperar(r) : r;   /* (issue 19) def async */
+}
+
+/* alvo.nome { } e alvo&.nome { }  (issue 29: o &. só chama se o alvo não for nil) */
+char *gerar_chamada_bloco(const char *alvo, const char *nome, const char *args, const char *bloco) {
+    if (nome[0] == '\001') {
+        char *interno = chamada_bloco_normal("rb$s", nome + 1, args, bloco);
+        char *r = formatar("rbSeguro(%s, (rb$s) => %s)", alvo, interno);
+        free(interno);
+        return r;
+    }
+    return chamada_bloco_normal(alvo, nome, args, bloco);
 }
 
 /* ---- Issue 11: métodos e parâmetros ---- */
@@ -1323,6 +1585,7 @@ typedef struct {
     /* (issue 13) def direto no corpo de uma classe */
     int    em_classe;             /* método da classe (e não uma função solta) */
     int    estatico;              /* def self.nome */
+    char  *singleton;             /* (issue 29) def objeto.nome: o objeto, ou NULL */
 } Metodo;
 
 #define MAX_METODOS 32
@@ -1368,6 +1631,7 @@ char *restaurar_declaracoes(char *salvo) {
 /* abre o escopo do método. Um def direto no corpo de uma classe (issue 13) é
  * método dela; ele não entra em metodos_definidos, que guarda só as funções soltas:
  * dentro de uma classe, nome sem objeto é chamada de método de self. */
+static char *singleton_pendente = NULL;   /* def obj.nome: o obj, até o abrir_metodo (issue 29) */
 static void abrir_metodo(const char *nome, int estatico) {
     if (topo_metodos + 1 >= MAX_METODOS) {
         fprintf(stderr, "erro: def aninhado demais (máximo %d)\n", MAX_METODOS);
@@ -1377,8 +1641,10 @@ static void abrir_metodo(const char *nome, int estatico) {
     memset(m, 0, sizeof *m);
     m->nome = strdup(nome);
     m->em_classe = classe_atual >= 0 && topo_metodos == 0;
-    m->estatico = estatico && m->em_classe;
-    if (!m->em_classe && !lista_tem(metodos_definidos, n_metodos_definidos, nome))
+    m->estatico = (estatico || em_singleton) && m->em_classe;
+    m->singleton = singleton_pendente;      /* issue 29 */
+    singleton_pendente = NULL;
+    if (!m->em_classe && !m->singleton && !lista_tem(metodos_definidos, n_metodos_definidos, nome))
         lista_add(&metodos_definidos, &n_metodos_definidos, nome);
     abrir_escopo(ESCOPO_METODO);          /* o def não enxerga as variáveis de fora */
     empilhar_contexto(CONTEXTO_METODO);
@@ -1387,6 +1653,12 @@ static void abrir_metodo(const char *nome, int estatico) {
 
 /* chamado logo depois de "def nome" */
 void iniciar_metodo(const char *nome) {
+    abrir_metodo(nome, 0);
+}
+
+/* (issue 29) chamado logo depois de "def objeto.nome" */
+void iniciar_metodo_singleton(const char *objeto, const char *nome) {
+    singleton_pendente = nome_js(objeto);
     abrir_metodo(nome, 0);
 }
 
@@ -1565,7 +1837,12 @@ char *gerar_metodo(Trecho *corpo) {
      * construtor não pode ser async */
     char *asinc = construtor ? strdup("") : marcar_funcao_async(m->nome, todo);
     char *r;
-    if (!m->em_classe) {
+    if (m->singleton) {      /* issue 29: def objeto.nome -> objeto['nome'] = function (...) { ... } */
+        char *indentado = indentar(todo);
+        r = formatar("%s['%s'] = %sfunction (%s) {\n%s};\n", m->singleton, m->nome, asinc, assinatura, indentado);
+        free(indentado);
+        free(m->singleton);
+    } else if (!m->em_classe) {
         char *indentado = indentar(todo);
         r = formatar("%sfunction %s(%s) {\n%s}\n", asinc, js, assinatura, indentado);
         free(indentado);
@@ -1901,7 +2178,17 @@ char *gerar_delegacao_membro(const char *macro, const char *nomes) {
 
 /* (issue 26) extend Forwardable no corpo da classe: o JS não precisa de nada */
 char *gerar_extend_membro(const char *macro, const char *modulo) {
-    if (strcmp(macro, "extend") == 0 && strcmp(modulo, "Forwardable") == 0) return strdup("");
+    if (strcmp(modulo, "Forwardable") == 0 && (strcmp(macro, "extend") == 0 || strcmp(macro, "include") == 0))
+        return strdup("");
+    Classe *c = classe_corrente();
+    if (c && (strcmp(macro, "include") == 0 || strcmp(macro, "extend") == 0)) {
+        /* issue 29: depois da declaração da classe, o runtime copia os métodos do módulo */
+        char *alvo = strcmp(modulo, "self") == 0 ? strdup(c->nome) : nome_js(modulo);
+        char *l = formatar("%s(%s, %s);\n", strcmp(macro, "include") == 0 ? "rbIncluirModulo" : "rbExtender", c->nome, alvo);
+        anexar(&c->pos, l);
+        free(l); free(alvo);
+        return strdup("");
+    }
     fprintf(stderr, "erro na linha %d: '%s %s' não é suportado no corpo da classe\n", yylineno, macro, modulo);
     return NULL;
 }
@@ -2020,6 +2307,18 @@ char *gerar_metodo_instancia(const char *nome, const char *assinatura, const cha
     char *cabecalho = formatar("%s(%s)", js, assinatura);
     char *r = bloco_membro(cabecalho, corpo);
     free(js); free(cabecalho);
+    /* issue 29: private/protected e module_function */
+    if (classe_atual >= 0) {
+        Classe *c = &classes[classe_atual];
+        if (strcmp(nome, "initialize") != 0) marcar_visibilidade(c, nome, c->modo);
+        free(ultimo_def_nome);
+        ultimo_def_nome = strdup(nome);
+        if (c->module_function) {
+            char *dois = formatar("%s\nstatic %s", r, r);
+            free(r);
+            r = dois;
+        }
+    }
     return r;
 }
 
@@ -2034,25 +2333,45 @@ char *gerar_metodo_classe(const char *nome, const char *assinatura, const char *
 
 /* chamado pelo cabeçalho "class Nome [< Base]", antes do corpo: assim o nome da
  * classe e as constantes já são conhecidos quando os métodos são lidos */
-void iniciar_classe(const char *nome, const char *base) {
-    if (classe_atual >= 0 || topo_metodos >= 0) {
-        fprintf(stderr, "erro na linha %d: class dentro de class ou de def não é suportada\n", yylineno);
-        exit(1);
-    }
-    if (achar_classe(nome)) {
-        fprintf(stderr, "erro na linha %d: class %s reaberta não é suportada\n", yylineno, nome);
+static int reaberturas = 0;
+
+static int classe_embutida_reabrivel(const char *nome) {
+    static const char *nomes[] = {"String", "Integer", "Float", "Numeric", "Array", "Hash", "Symbol",
+        "NilClass", "TrueClass", "FalseClass", "Object", "Range", "Kernel", "Proc", NULL};
+    for (int i = 0; nomes[i]; i++) if (strcmp(nome, nomes[i]) == 0) return 1;
+    return 0;
+}
+
+static void iniciar_tipo(const char *nome, const char *base, int modulo) {
+    if (topo_metodos >= 0) {
+        fprintf(stderr, "erro na linha %d: class dentro de def não é suportada\n", yylineno);
         exit(1);
     }
     if (n_classes >= MAX_CLASSES) {
         fprintf(stderr, "erro: classes demais (máximo %d)\n", MAX_CLASSES);
         exit(1);
     }
+    Classe *antes = achar_classe(nome);
     Classe *c = &classes[n_classes];
     memset(c, 0, sizeof *c);
     c->nome = strdup(nome);
-    c->base = base ? strdup(base) : NULL;
+    c->base = base ? strdup(base) : (antes && antes->base ? strdup(antes->base) : NULL);
+    c->modulo = modulo;
+    c->pai = classe_atual;
+    if (antes) {              /* class Foo ... end de novo: os métodos entram na classe que já existe */
+        c->reaberta = 1;
+        c->js_nome = formatar("%s$r%d", nome, ++reaberturas);
+    } else if (classe_embutida_reabrivel(nome)) {   /* class String ... end */
+        c->reaberta = 2;
+        c->js_nome = formatar("%s$r%d", nome, ++reaberturas);
+    }
     classe_atual = n_classes++;
 }
+
+/* chamado pelo cabeçalho "class Nome [< Base]", antes do corpo: assim o nome da
+ * classe e as constantes já são conhecidos quando os métodos são lidos */
+void iniciar_classe(const char *nome, const char *base) { iniciar_tipo(nome, base, 0); }
+void iniciar_modulo(const char *nome) { iniciar_tipo(nome, NULL, 1); }
 
 /* LIMITE = 3 no corpo da classe -> static LIMITE = 3; */
 char *gerar_constante_classe(const char *nome, const char *expr) {
@@ -2063,27 +2382,123 @@ char *gerar_constante_classe(const char *nome, const char *expr) {
 }
 
 /* attr_reader :a, :b -> um método por nome: a() { return this._a; }
- * "nomes" vem separado por vírgula ("a,b"). Devolve NULL (e avisa) para outra
- * macro: attr_writer, attr_accessor, private... não fazem parte desta issue. */
+ * attr_writer :a -> 'a='(v) { this._a = v; return v; }; attr_accessor faz os dois.
+ * "nomes" vem separado por vírgula ("a,b"). Também: private :a, :b (e protected, public),
+ * alias_method :novo, :velho, define_method e as macros que não mudam nada aqui
+ * (private_constant...). Devolve NULL (e avisa) para outra macro. */
 char *gerar_attr_reader(const char *macro, const char *nomes) {
     if (strcmp(macro, "def_delegators") == 0 || strcmp(macro, "def_delegator") == 0)
         return gerar_delegacao_membro(macro, nomes);   /* issue 26 */
-    if (strcmp(macro, "attr_reader") != 0) {
-        fprintf(stderr, "erro na linha %d: '%s' não é suportado no corpo da classe (só attr_reader e def_delegators)\n",
-                yylineno, macro);
+    Classe *c = classe_corrente();
+    int leitor = strcmp(macro, "attr_reader") == 0 || strcmp(macro, "attr_accessor") == 0 || strcmp(macro, "attr") == 0;
+    int escritor = strcmp(macro, "attr_writer") == 0 || strcmp(macro, "attr_accessor") == 0;
+    int modo = strcmp(macro, "private") == 0 ? 1 : strcmp(macro, "protected") == 0 ? 2 : strcmp(macro, "public") == 0 ? 0 : -1;
+
+    if (modo >= 0 && c) {
+        char *copia = strdup(nomes), *save = NULL;
+        for (char *n = strtok_r(copia, ",", &save); n; n = strtok_r(NULL, ",", &save))
+            marcar_visibilidade(c, n, modo);
+        free(copia);
+        return strdup("");
+    }
+    if (strcmp(macro, "private_constant") == 0 || strcmp(macro, "public_constant") == 0 ||
+        strcmp(macro, "private_class_method") == 0 || strcmp(macro, "public_class_method") == 0 ||
+        strcmp(macro, "module_function") == 0 || strcmp(macro, "attr_internal") == 0)
+        return strdup("");
+    if (strcmp(macro, "alias_method") == 0 && c) {
+        char *copia = strdup(nomes), *v = strchr(copia, ',');
+        if (v) {
+            *v = '\0';
+            char *l = formatar("rbAlias(%s, '%s', '%s');\n", c->nome, copia, v + 1);
+            anexar(&c->pos, l);
+            free(l);
+        }
+        free(copia);
+        return strdup("");
+    }
+    if (!leitor && !escritor) {
+        fprintf(stderr, "erro na linha %d: '%s' não é suportado no corpo da classe\n", yylineno, macro);
         return NULL;
     }
+    const char *estatico = em_singleton ? "static " : "";
     char *copia = strdup(nomes), *save = NULL, *r = strdup("");
     for (char *n = strtok_r(copia, ",", &save); n; n = strtok_r(NULL, ",", &save)) {
-        char *js = nome_metodo_classe(n);
-        char *m = formatar("%s%s() {\n  return this._%s;\n}\n", *r ? "\n" : "", js, n);
-        char *t = juntar(r, m);
-        free(js); free(m); free(r);
-        r = t;
+        if (leitor) {
+            char *js = nome_metodo_classe(n);
+            char *m = formatar("%s%s%s() {\n  return this._%s;\n}\n", *r ? "\n" : "", estatico, js, n);
+            char *t = juntar(r, m);
+            if (c && !em_singleton) marcar_visibilidade(c, n, c->modo);
+            free(js); free(m); free(r);
+            r = t;
+        }
+        if (escritor) {
+            char *setter = formatar("%s=", n);
+            char *js = nome_metodo_classe(setter);
+            char *m = formatar("%s%s%s(v) {\n  this._%s = v;\n  return v;\n}\n", *r ? "\n" : "", estatico, js, n);
+            char *t = juntar(r, m);
+            if (c && !em_singleton) marcar_visibilidade(c, setter, c->modo);
+            free(setter); free(js); free(m); free(r);
+            r = t;
+        }
     }
     free(copia);
     return r;
 }
+
+/* private, protected, public e module_function sozinhos numa linha: valem para os def seguintes */
+char *gerar_modo_classe(const char *nome) {
+    Classe *c = classe_corrente();
+    if (c && strcmp(nome, "private") == 0)  { c->modo = 1; c->module_function = 0; return strdup(""); }
+    if (c && strcmp(nome, "protected") == 0) { c->modo = 2; c->module_function = 0; return strdup(""); }
+    if (c && strcmp(nome, "public") == 0)   { c->modo = 0; c->module_function = 0; return strdup(""); }
+    if (c && strcmp(nome, "module_function") == 0) { c->module_function = 1; return strdup(""); }
+    fprintf(stderr, "erro na linha %d: '%s' não é suportado no corpo da classe\n", yylineno, nome);
+    return NULL;
+}
+
+/* private def nome ... end: só esse método muda de visibilidade */
+char *aplicar_visibilidade_def(const char *macro, char *texto) {
+    Classe *c = classe_corrente();
+    int modo = strcmp(macro, "private") == 0 ? 1 : strcmp(macro, "protected") == 0 ? 2 : strcmp(macro, "public") == 0 ? 0 : -1;
+    if (modo >= 0 && c && ultimo_def_nome) { marcar_visibilidade(c, ultimo_def_nome, modo); return texto; }
+    if (strcmp(macro, "module_function") == 0 || strcmp(macro, "private_class_method") == 0) return texto;
+    fprintf(stderr, "erro na linha %d: '%s def' não é suportado no corpo da classe\n", yylineno, macro);
+    free(texto);
+    return NULL;
+}
+
+/* alias novo velho */
+char *gerar_alias(const char *macro, const char *novo, const char *velho) {
+    Classe *c = classe_corrente();
+    if (strcmp(macro, "alias") != 0 || !c) {
+        fprintf(stderr, "erro na linha %d: '%s' não é suportado no corpo da classe\n", yylineno, macro);
+        return NULL;
+    }
+    char *l = formatar("rbAlias(%s, '%s', '%s');\n", c->nome, novo, velho);
+    anexar(&c->pos, l);
+    free(l);
+    return strdup("");
+}
+
+/* define_method(:nome) { |x| ... }: o bloco vira function (e não seta) para que o this seja o objeto */
+char *gerar_define_method(const char *macro, const char *nomes, const char *bloco) {
+    Classe *c = classe_corrente();
+    if (strcmp(macro, "define_method") != 0 || !c) {
+        fprintf(stderr, "erro na linha %d: '%s' com bloco não é suportado no corpo da classe\n", yylineno, macro);
+        return NULL;
+    }
+    const char *fim = strstr(bloco, ") => {");
+    if (bloco[0] != '(' || !fim) { fprintf(stderr, "erro na linha %d: define_method com bloco inválido\n", yylineno); return NULL; }
+    char *fn = formatar("function (%.*s) {%s", (int)(fim - bloco - 1), bloco + 1, fim + strlen(") => {"));
+    char *l = formatar("rbDefinirMetodo(%s, '%s', %s);\n", c->nome, nomes, fn);
+    anexar(&c->pos, l);
+    free(l); free(fn);
+    return strdup("");
+}
+
+/* class << self ... end: os def e attr_* de dentro são da classe (static) */
+void entrar_singleton(void) { em_singleton = 1; }
+void sair_singleton(void) { em_singleton = 0; }
 
 /* junta os membros do corpo da classe, com uma linha em branco entre eles */
 char *juntar_membro(const char *corpo, const char *membro) {
@@ -2093,14 +2508,54 @@ char *juntar_membro(const char *corpo, const char *membro) {
 
 /* fecha a classe. Ela continua registrada em classes (nome, superclasse e
  * constantes): uma subclasse declarada depois ainda enxerga as constantes. */
-char *gerar_classe(const char *corpo) {
+/* fecha a classe. Ela continua registrada em classes (nome, superclasse e
+ * constantes): uma subclasse declarada depois ainda enxerga as constantes.
+ * Issue 29: depois da declaração saem include, extend, alias...; uma classe aninhada
+ * sai antes da externa e vira Externa.Nome; uma classe reaberta vira uma classe
+ * temporária cujos métodos o runtime copia para a original (rbReabrir). */
+char *gerar_classe(const char *corpo_dado) {
     Classe *c = &classes[classe_atual];
-    char *cabecalho = c->base ? formatar("class %s extends %s", c->nome, c->base)
-                              : formatar("class %s", c->nome);
-    char *r = bloco_membro(cabecalho, corpo);
-    free(cabecalho);
-    classe_atual = -1;
-    return r;
+    char *corpo = strdup(corpo_dado);
+    if (c->n_privados || c->n_protegidos) {
+        char *itens = strdup("");
+        for (int i = 0; i < c->n_privados; i++) {
+            char *t = formatar("%s'%s': 'private', ", itens, c->privados[i]); free(itens); itens = t;
+        }
+        for (int i = 0; i < c->n_protegidos; i++) {
+            char *t = formatar("%s'%s': 'protected', ", itens, c->protegidos[i]); free(itens); itens = t;
+        }
+        char *vis = formatar("static rbVisibilidade = { %s};\n", itens);
+        char *novo = *corpo ? formatar("%s\n%s", corpo, vis) : strdup(vis);
+        free(itens); free(vis); free(corpo);
+        corpo = novo;
+    }
+    const char *nome_js = c->js_nome ? c->js_nome : c->nome;
+    char *cabecalho = (c->base && !c->reaberta) ? formatar("class %s extends %s", nome_js, c->base)
+                                                 : formatar("class %s", nome_js);
+    char *texto = strdup(c->aninhadas ? c->aninhadas : "");
+    char *classe_js = bloco_membro(cabecalho, corpo);
+    anexar(&texto, classe_js);
+    if (c->reaberta == 1) {
+        char *l = formatar("rbReabrir(%s, %s);\n", c->nome, nome_js);
+        anexar(&texto, l); free(l);
+    } else if (c->reaberta == 2) {
+        char *l = formatar("rbReabrirBuiltin('%s', %s);\n", c->nome, nome_js);
+        anexar(&texto, l); free(l);
+    }
+    if (c->pos) anexar(&texto, c->pos);
+    free(cabecalho); free(classe_js); free(corpo);
+
+    int pai = c->pai;
+    classe_atual = pai;
+    if (pai >= 0) {
+        Classe *p = &classes[pai];
+        anexar(&p->aninhadas, texto);
+        char *l = formatar("%s.%s = %s;\n", p->nome, c->nome, nome_js);
+        anexar(&p->pos, l);
+        free(l); free(texto);
+        return strdup("");
+    }
+    return texto;
 }
 
 /* Classe.new(a, b) -> new Classe(a, b). Um alvo que não é um nome simples
@@ -2155,9 +2610,14 @@ char *gerar_super(const char *args) {
     char *r;
     if (construtor) r = formatar("super(%s)", a);
     else {
-        char *js = nome_chamavel(m->nome);
-        r = formatar("super.%s(%s)", js, a);
-        free(js);
+        size_t nn = strlen(m->nome);
+        if (nn > 0 && (m->nome[nn - 1] == '?' || m->nome[nn - 1] == '!'))
+            r = formatar("super['%s'](%s)", m->nome, a);   /* issue 29: o def usa o nome 'par?' entre aspas */
+        else {
+            char *js = nome_chamavel(m->nome);
+            r = formatar("super.%s(%s)", js, a);
+            free(js);
+        }
     }
     free(a);
     return r;
@@ -2172,15 +2632,17 @@ char *gerar_heranca(const char *base) {
 
 /* Converte o símbolo do operador para o nome usado no JavaScript. */
 char *nome_operador(const char *nome) {
-    if (strcmp(nome, "+") == 0)
-        return strdup("op_mais");
-
-    if (strcmp(nome, "-") == 0)
-        return strdup("op_menos");
-
-    if (strcmp(nome, "==") == 0)
-        return strdup("op_igual");
-
+    static const char *tabela[][2] = {
+        {"+", "op_mais"}, {"-", "op_menos"}, {"==", "op_igual"}, {"*", "op_vezes"}, {"/", "op_dividido"},
+        {"%", "op_resto"}, {"**", "op_potencia"}, {"<", "op_menor"}, {">", "op_maior"},
+        {"<=", "op_menor_igual"}, {">=", "op_maior_igual"}, {"<=>", "op_comparar"},
+        {"[]", "op_indice"}, {"[]=", "op_indice_atrib"}, {"<<", "op_inserir"}, {"-@", "op_negar"},
+        {"+@", "op_positivo"}, {"!", "op_nao"}, {"===", "op_igual_triplo"}, {"!=", "op_diferente"},
+        {"&", "op_e"}, {"|", "op_ou"}, {"^", "op_ou_exclusivo"}, {"~", "op_complemento"},
+        {">>", "op_deslocar_direita"}, {NULL, NULL}
+    };
+    for (int i = 0; tabela[i][0]; i++)
+        if (strcmp(nome, tabela[i][0]) == 0) return strdup(tabela[i][1]);
     return strdup(nome);
 }
 
@@ -2382,6 +2844,24 @@ static char *montar_tratamento(const char *corpo, const char *resg, const char *
         js = combinado;
     }
 
+    /* issue 29: retry no rescue repete o corpo e os rescue (o ensure roda só no fim) */
+    if (usou_retry) {
+        char *fechado = juntar(js, "\n}\n");
+        char *ind_js = indentar(fechado);
+        int id = ++n_tentar;
+        char *laco = formatar(
+            "rbTentar%d: for (;;) {\n"
+            "  try {\n%s    break rbTentar%d;\n"
+            "  } catch (rb$tentar) {\n"
+            "    if (rb$tentar === rbRetry) continue rbTentar%d;\n"
+            "    throw rb$tentar;\n"
+            "  }\n"
+            "}\n", id, ind_js, id, id);
+        free(js); free(fechado); free(ind_js);
+        js = formatar("{\n%s", laco);   /* o "\n}\n" que vem a seguir fecha este bloco */
+        free(laco);
+    }
+
     if (gar) {
         char *ind_garantia = indentar(gar);
         char *js_fechado = juntar(js, "\n}\n");
@@ -2415,6 +2895,7 @@ Trecho *gerar_tratamento(Trecho *corpo, Trecho *resgates,
 
     char *comando = montar_tratamento(c, r, a, g);
     char *com_valor = montar_tratamento(c_retorno, r_retorno, a_retorno, g);
+    usou_retry = 0;
     char *retorno = juntar(com_valor, "return null;\n");
 
     free(c); free(c_retorno); free(r); free(r_retorno); free(a); free(a_retorno); free(g); free(com_valor);
@@ -2425,6 +2906,7 @@ Trecho *gerar_tratamento(Trecho *corpo, Trecho *resgates,
 
     Trecho *resultado = novo_trecho(comando, strdup("null"));
     resultado->retorno = retorno;
+    resultado->eh_begin = !resgates && !alternativa && !garantia;   /* issue 29 */
 
     return resultado;
 }
@@ -2541,9 +3023,9 @@ Trecho *gerar_raise(const char *args) {
  *                                   (await rbLoopAsync(async () => { ... }))  se o bloco usa await
  *
  * O Fiber é do runtime (RbFiber) e roda sobre async/await: o corpo do Fiber é uma
- * função async, e resume e Fiber.yield esperam (await). O await só vale no nível
- * principal do programa, dentro do bloco do Fiber e dentro de um loop do: um
- * resume ou Fiber.yield dentro de def, each, times... gera JS inválido. */
+ * função async, e resume e Fiber.yield esperam (await). O await vale no nível
+ * principal do programa, dentro de def, lambda, loop do e dos blocos de each, times,
+ * map... (veja o limite na issue 19). */
 
 /* o bloco já gerado é uma função de seta: (x) => { } vira async (x) => { } */
 static char *funcao_async(const char *bloco) {
@@ -2588,8 +3070,10 @@ char *gerar_loop(const char *bloco) {
  *   - um def cujo corpo usa await vira async (marcar_funcao_async) e as chamadas
  *     a ele, feitas depois da definição, levam await (esperar). Como a chamada
  *     leva await, o def que chama também vira async: vale em cadeia.
- * Limite: o await dentro de um bloco comum (each, map, times...) gera JS inválido,
- * como o resume da issue 18. */
+ * Blocos de each, times, map, collect, each_with_index, select, filter, reject, upto e
+ * downto que esperam algo viram async, e o runtime espera cada volta antes da
+ * próxima (rbBlocoAsync, issue 26). Limite: o await dentro do bloco de qualquer outro
+ * método, como um def seu que faz yield, gera JS inválido. */
 
 /* Thread.new(args) do |x| ... end (bloco já gerado) */
 char *gerar_thread(const char *args, const char *bloco) {
@@ -2640,9 +3124,8 @@ char *marcar_funcao_async(const char *nome, const char *corpo) {
  * O Mutex é do runtime (RbMutex): quem chega depois espera numa fila, então o
  * synchronize é async e sempre leva await. O bloco dele vira async se espera
  * alguma coisa. Bloco sem parâmetros é bloco comum: sai () => { ... }.
- * Mesmo limite da issue 19: o await só vale no nível principal, dentro de um
- * def, de uma lambda ou do bloco de um Thread; synchronize dentro de each ou
- * times gera JS inválido. */
+ * Mesmo limite da issue 19: o await vale no nível principal, dentro de um def, de
+ * uma lambda, do bloco de um Thread e dos blocos de each, times, map... */
 
 char *gerar_mutex(void) {
     return strdup("new RbMutex()");
@@ -2668,10 +3151,9 @@ char *gerar_synchronize(const char *alvo, const char *bloco) {
  *
  * A tarefa é do runtime (RbTarefa), sobre async/await: o Async espera todas as
  * tarefas filhas terminarem, como o do Ruby, então ele leva await. Só vale depois
- * de require "async" (usou_async). Mesmo limite das issues 18 a 20: o await só
- * vale no nível principal, dentro de um def, de uma lambda ou do bloco de uma
- * tarefa; tarefa.wait ou sleep dentro de each ou times gera JS inválido (o
- * parent.async dentro deles não: o await fica no bloco da tarefa). */
+ * de require "async" (usou_async). Mesmo limite da issue 19: o await vale no nível
+ * principal, dentro de um def, de uma lambda, do bloco de uma tarefa e dos blocos
+ * de each, times, map... */
 
 /* Async do |parent| ... end (bloco já gerado). O bloco sempre vira async. */
 char *gerar_async(const char *bloco) {
@@ -2744,6 +3226,7 @@ char *gerar_ractor(const char *args, const char *bloco) {
 /* $nome -> $nome. $stdin é o rbStdin do runtime. */
 char *gerar_global(const char *nome) {
     if (strcmp(nome, "$stdin") == 0) return strdup("rbStdin");
+    if (strcmp(nome, "$stdout") == 0 || strcmp(nome, "$stderr") == 0) return strdup(nome);   /* issue 29 */
     if (!lista_tem(globais, n_globais, nome)) lista_add(&globais, &n_globais, nome);
     return strdup(nome);
 }
@@ -2782,13 +3265,20 @@ char *gerar_var_classe_membro(const char *nome, const char *expr) {
 
 %}
 
+/* A gramática tem 46 conflitos shift/reduce conhecidos. Todos são resolvidos com o
+ * padrão do Bison (shift), que é o que o Ruby faz: um "do" ou "{" depois de uma
+ * chamada pertence à chamada mais próxima (chamada_encadeada, chamada_funcao e
+ * primario), e um "|" depois de "{" abre os parâmetros do bloco (parametros_bloco).
+ * Com %expect o Bison só avisa se o número mudar: então um conflito novo aparece. */
+%expect 48
+
 %union {
   char *str;
   struct Trecho *trecho;   /* issue 7: instrução como comando e como valor */
 }
 
 
-/* ==================== 2. TOKENS (88) ==================== */
+/* ==================== 2. TOKENS ==================== */
 
 /* Issue 1: Estrutura executável */
 %token FIMDELINHA FIMARQUIVO ERRO_LEXICO ABRE_PAR FECHA_PAR VIRGULA
@@ -2802,7 +3292,7 @@ char *gerar_var_classe_membro(const char *nome, const char *expr) {
 %token MAIS MENOS VEZES DIVIDIDO RESTO ELEVADO
 
 /* Issue 4: Variáveis e atribuições */
-%token <str> IDENTIFICADOR CONSTANTE
+%token <str> IDENTIFICADOR CONSTANTE IDENTIFICADOR_CMD   /* IDENTIFICADOR_CMD: nome depois de ponto com argumento sem parênteses (issue 29) */
 %token IGUAL MAIS_IGUAL MENOS_IGUAL
 
 /* Issue 5: Tipos e valores */
@@ -2816,7 +3306,7 @@ char *gerar_var_classe_membro(const char *nome, const char *expr) {
 %token IF ELSIF ELSE UNLESS CASE WHEN THEN END INTERROGACAO DOIS_PONTOS
 
 /* Issue 8: Repetições */
-%token WHILE UNTIL FOR IN DO BREAK NEXT REDO BARRA
+%token WHILE UNTIL FOR IN DO BREAK NEXT REDO RETRY BARRA
 
 /* Issue 9: Arrays e hashes */
 %token <str> ROTULO LISTA_PALAVRAS
@@ -2850,6 +3340,15 @@ char *gerar_var_classe_membro(const char *nome, const char *expr) {
 /* Issue 23: Referências e escopos */
 %token <str> VAR_GLOBAL VAR_CLASSE
 
+/* Issue 29: o que faltava na sintaxe */
+%token VEZES_IGUAL DIVIDIDO_IGUAL ELEVADO_IGUAL RESTO_IGUAL OU_IGUAL E_IGUAL
+%token COMPARA TRIPLO_IGUAL DESLOCA_D CIRCUNFLEXO TIL E_BIN
+%token AND_PAL OR_PAL NOT_PAL
+%token <str> LISTA_SIMBOLOS
+%token RESCUE_MOD
+%token MODULE
+%token <str> OPERADOR_METODO
+
 /* Precedência (do mais fraco ao mais forte), igual à do Ruby: os lógicos são os
  * mais fracos, == e != vêm abaixo de < > <= >= e o ! é o mais forte de todos
  * (!a == b é (!a) == b). */
@@ -2865,19 +3364,25 @@ char *gerar_var_classe_membro(const char *nome, const char *expr) {
 %precedence ARGUMENTO_UNICO   /* só para %prec (não vem do léxico) */
 %precedence FECHA_PAR
 
+/* issue 29: and, or e not são os mais fracos; x rescue y logo acima deles */
+%left  AND_PAL OR_PAL
+%right NOT_PAL
+%nonassoc RESCUE_MOD
 %right INTERROGACAO DOIS_PONTOS
 %nonassoc PONTO_PONTO TRES_PONTOS
 %left  OU_LOGICO
 %left  E_LOGICO
-%nonassoc IGUAL_IGUAL DIFERENTE
+%nonassoc IGUAL_IGUAL DIFERENTE COMPARA TRIPLO_IGUAL
 %left  MAIOR MENOR MAIOR_IGUAL MENOR_IGUAL
-%left  INSERE   /* a << b: abaixo de + - e acima das comparações, como no Ruby */
+%left  BARRA CIRCUNFLEXO   /* a | b e a ^ b */
+%left  E_BIN               /* a & b */
+%left  INSERE DESLOCA_D   /* a << b: abaixo de + - e acima das comparações, como no Ruby */
 %left  MAIS MENOS
 %left  VEZES DIVIDIDO RESTO
 %precedence UMENOS  /* só para %prec do menos unário (não vem do léxico):
                         abaixo de ** e acima de * / %, como no Ruby: -2 ** 2 = -4 */
 %right ELEVADO
-%right NAO_LOGICO
+%right NAO_LOGICO TIL
 /* (issue 11) "x - 1", "x [0]" e "x * y" com x variável são conta e índice, e não
  * chamada sem parênteses com argumento -1, [0] ou *y: o nome sozinho vence */
 %precedence ABRE_COL
@@ -2893,18 +3398,20 @@ char *gerar_var_classe_membro(const char *nome, const char *expr) {
 %type <str> literal chamada_encadeada chamada_funcao
 %type <str> expressao_relacional expressao_logica
 %type <str> valor lista_when ternario intervalo parametros_bloco bloco repeticao
-%type <str> definicao_metodo cabecalho_metodo parametros parametro chamada_sem_parenteses
+%type <str> definicao_metodo cabecalho_metodo parametros parametro chamada_sem_parenteses chamada_cmd
 %type <str> lambda parametros_lambda nomes_lambda argumento_bloco requisicao   /* issue 12 */
 %type <str> classe corpo_classe membro_classe metodo_classe lista_simbolos   /* issue 13 */
 %type <str> parametro_bloco_nomeado                                          /* issue 17 */
 %type <str> constante_com_escopo                                             /* issue 19 */
 %type <str> chamada_super                                                    /* issue 16 */
-%type <str> heranca nome_metodo   /* issue 14 */
+%type <str> heranca nome_metodo inicio_def inicio_def_self   /* issue 14 */
 %type <str> variavel              /* issue 23 */
 %type <trecho> corpo_lambda   /* issue 12 */
 %type <trecho> instrucao modificador condicional senao senao_final retorno
 %type <trecho> tratamento lancamento resgates resgate garantia alternativa
 %type <str> cabeca_resgate lista_classes   /* issue 26 */
+%type <str> op_composto alvo_m lista_alvos param_bloco lista_param_bloco   /* issue 29 */
+%type <trecho> atribuicao_multipla instrucao_fluxo                      /* issue 29 */
 %type <trecho> casos resto_casos corpo linhas controle
 
 
@@ -2950,7 +3457,15 @@ instrucao : saida
           | classe { $$ = trecho_declaracao($1); }                  /* issue 13 */
           | tratamento { $$ = $1; }
           | lancamento { $$ = $1; }
+          | atribuicao_multipla { $$ = $1; }                        /* issue 29 */
+          /* issue 29: x or return, ok and break, valido or raise "erro" */
+          | expressao OR_PAL instrucao_fluxo
+              { $$ = gerar_unless($1, $3, NULL); free($1); }
+          | expressao AND_PAL instrucao_fluxo
+              { $$ = gerar_if($1, $3, NULL); free($1); }
           ;
+
+instrucao_fluxo : retorno | controle | lancamento ;
 
 /* ---- Issue 2: Strings e saída ----
  * regras: saida, string, partes_string, argumentos */
@@ -2958,6 +3473,8 @@ instrucao : saida
 saida    : nome_saida
              { $$ = gerar_saida($1, NULL); free($1); }
          | nome_saida argumentos
+             { $$ = gerar_saida($1, $2); free($1); free($2); }
+         | nome_saida chamada_cmd
              { $$ = gerar_saida($1, $2); free($1); free($2); }
          | nome_saida ABRE_PAR FECHA_PAR
              { $$ = gerar_saida($1, NULL); free($1); }
@@ -3053,12 +3570,35 @@ expressao : expressao MAIS expressao
               { $$ = gerar_insercao($1, $3); free($1); free($3); }
           | MENOS expressao %prec UMENOS
               { $$ = gerar_unario($2); free($2); }
+          /* issue 29 */
+          | expressao COMPARA expressao
+              { $$ = formatar("rbComparar(%s, %s)", $1, $3); free($1); free($3); }
+          | expressao TRIPLO_IGUAL expressao
+              { char *a = classe_embutida($1);
+                $$ = formatar("rbIgualTriplo(%s, %s)", a, $3); free(a); free($1); free($3); }
+          | expressao CIRCUNFLEXO expressao
+              { $$ = formatar("rbOuExclusivo(%s, %s)", $1, $3); free($1); free($3); }
+          | expressao BARRA expressao
+              { $$ = formatar("rbOu(%s, %s)", $1, $3); free($1); free($3); }
+          | expressao E_BIN expressao
+              { $$ = formatar("rbE(%s, %s)", $1, $3); free($1); free($3); }
+          | expressao DESLOCA_D expressao
+              { $$ = formatar("rbDeslocarDireita(%s, %s)", $1, $3); free($1); free($3); }
+          | TIL expressao %prec NAO_LOGICO
+              { $$ = formatar("rbComplemento(%s)", $2); free($2); }
+          | expressao AND_PAL expressao
+              { $$ = gerar_logico("&&", $1, $3); free($1); free($3); }
+          | expressao OR_PAL expressao
+              { $$ = gerar_logico("||", $1, $3); free($1); free($3); }
+          | NOT_PAL expressao
+              { $$ = gerar_negacao($2); free($2); }
+          | expressao RESCUE_MOD expressao
+              { $$ = formatar("rbResgatar(() => %s, () => %s)", $1, $3); free($1); free($3); }
           | expressao_relacional   /* issue 6 */
           | expressao_logica       /* issue 6 */
           | ternario               /* issue 7 */
           | intervalo              /* issue 10 */
           | primario
-          | chamada_encadeada
           ;
 
 /* string entra aqui para valer como operando: '%.2f' % saldo */
@@ -3075,6 +3615,12 @@ primario  : NUMERO_INTEIRO
               {
                   if (strcmp($1, "Float") == 0)
                       $$ = formatar("rbConverterFloat(%s)", $3);
+                  else if (strcmp($1, "Integer") == 0)
+                      $$ = formatar("rbConverterInteger(%s)", $3);
+                  else if (strcmp($1, "String") == 0)
+                      $$ = formatar("rbToS(%s)", $3);
+                  else if (strcmp($1, "Array") == 0)
+                      $$ = formatar("rbConverterArray(%s)", $3);
                   else {
                       char *nome = gerar_variavel($1);
                       $$ = formatar("%s(%s)", nome, $3);
@@ -3083,9 +3629,21 @@ primario  : NUMERO_INTEIRO
                   free($1);
                   free($3);
               }
+          | CONSTANTE ABRE_PAR expressao VIRGULA expressao FECHA_PAR
+              {
+                  if (strcmp($1, "Integer") == 0)
+                      $$ = formatar("rbConverterInteger(%s, %s)", $3, $5);
+                  else {
+                      char *nome = gerar_variavel($1);
+                      $$ = formatar("%s(%s, %s)", nome, $3, $5);
+                      free(nome);
+                  }
+                  free($1); free($3); free($5);
+              }
           | CONSTANTE
               { $$ = gerar_variavel($1); free($1); }
           | chamada_funcao     /* issue 11: primario, para aceitar format(...).tr(...) */
+          | chamada_encadeada  /* issue 29: primario, para aceitar a.b[0], a.b.c = 1 e (a.b).c */
           | literal            /* issue 5 */
           | vetor              /* issue 9 */
           | hash               /* issue 9 */
@@ -3124,18 +3682,64 @@ primario  : NUMERO_INTEIRO
 
 atribuicao : alvo IGUAL valor
                { $$ = gerar_atribuicao($1, $3); free($1); free($3); }
-           | alvo MAIS_IGUAL valor
-               { $$ = gerar_atribuicao_composta($1, "+", $3); free($1); free($3); }
-           | alvo MENOS_IGUAL valor
-               { $$ = gerar_atribuicao_composta($1, "-", $3); free($1); free($3); }
+           /* issue 29: += -= *= /= %= **= ||= &&= */
+           | alvo op_composto valor
+               { $$ = gerar_atribuicao_composta($1, $2, $3); free($1); free($3); }
            /* issue 9: lista[i] = v, hash[k] = v, hash[k] += 1 */
            | primario ABRE_COL expressao FECHA_COL IGUAL valor
                { $$ = gerar_atribuicao_indice($1, $3, "=", $6); free($1); free($3); free($6); }
-           | primario ABRE_COL expressao FECHA_COL MAIS_IGUAL valor
-               { $$ = gerar_atribuicao_indice($1, $3, "+", $6); free($1); free($3); free($6); }
-           | primario ABRE_COL expressao FECHA_COL MENOS_IGUAL valor
-               { $$ = gerar_atribuicao_indice($1, $3, "-", $6); free($1); free($3); free($6); }
+           | primario ABRE_COL expressao FECHA_COL op_composto valor
+               { $$ = gerar_atribuicao_indice($1, $3, $5, $6); free($1); free($3); free($6); }
+           /* issue 29: objeto.nome = v e objeto.nome += 1 chamam o método nome= */
+           | primario PONTO IDENTIFICADOR IGUAL valor
+               { $$ = gerar_atribuicao_attr($1, $3, "=", $5); free($1); free($3); free($5); }
+           | primario PONTO IDENTIFICADOR op_composto valor
+               { $$ = gerar_atribuicao_attr($1, $3, $4, $5); free($1); free($3); free($5); }
            ;
+
+op_composto : MAIS_IGUAL     { $$ = "+"; }
+            | MENOS_IGUAL    { $$ = "-"; }
+            | VEZES_IGUAL    { $$ = "*"; }
+            | DIVIDIDO_IGUAL { $$ = "/"; }
+            | RESTO_IGUAL    { $$ = "%"; }
+            | ELEVADO_IGUAL  { $$ = "**"; }
+            | OU_IGUAL       { $$ = "||"; }
+            | E_IGUAL        { $$ = "&&"; }
+            ;
+
+/* issue 29: a, b = b, a   a, *resto = lista   x, y = ponto   a[i], a[j] = a[j], a[i] */
+atribuicao_multipla
+    : lista_alvos IGUAL valor
+        { $$ = gerar_atribuicao_multipla($1, $3, 1); free($1); free($3); }
+    | lista_alvos IGUAL expressao VIRGULA expressoes
+        { char *r = formatar("%s, %s", $3, $5);
+          $$ = gerar_atribuicao_multipla($1, r, 0); free(r); free($1); free($3); free($5); }
+    ;
+
+lista_alvos
+    : alvo_m VIRGULA alvo_m
+        { $$ = formatar("%s\3%s", $1, $3); free($1); free($3); }
+    | alvo_m VIRGULA VEZES alvo_m
+        { $$ = formatar("%s\3*%s", $1, $4); free($1); free($4); }
+    | VEZES alvo_m VIRGULA alvo_m
+        { $$ = formatar("*%s\3%s", $2, $4); free($2); free($4); }
+    | lista_alvos VIRGULA alvo_m
+        { $$ = formatar("%s\3%s", $1, $3); free($1); free($3); }
+    | lista_alvos VIRGULA VEZES alvo_m
+        { $$ = formatar("%s\3*%s", $1, $4); free($1); free($4); }
+    ;
+
+/* cada alvo vira um texto: V nome | I objeto \2 indice | A objeto \2 nome */
+alvo_m
+    : IDENTIFICADOR   { $$ = formatar("V%s", $1); free($1); }
+    | VAR_INSTANCIA   { $$ = formatar("V%s", $1); free($1); }
+    | VAR_GLOBAL      { $$ = formatar("V%s", $1); free($1); }
+    | VAR_CLASSE      { $$ = formatar("V%s", $1); free($1); }
+    | primario ABRE_COL expressao FECHA_COL
+        { $$ = formatar("I%s\2%s", $1, $3); free($1); free($3); }
+    | primario PONTO IDENTIFICADOR
+        { $$ = formatar("A%s\2%s", $1, $3); free($1); free($3); }
+    ;
 
 /* o que pode ficar à direita do = (issue 7: if e case também têm valor) */
 valor      : expressao
@@ -3204,8 +3808,12 @@ condicional
     | UNLESS { abrir_bloco_js(); } expressao entao corpo senao_final END
         { $$ = gerar_unless($3, $5, $6); free($3);
           guardar_declaracoes(fechar_bloco_js()); }
-    | CASE { abrir_bloco_js(); } expressao fim_opcional casos END
-        { $$ = gerar_case($3, $5); free($3);
+    | CASE { abrir_bloco_js(); entrar_case(1); } expressao fim_opcional casos END
+        { $$ = gerar_case($3, $5); free($3); sair_case();
+          guardar_declaracoes(fechar_bloco_js()); }
+    /* issue 29: case sem valor: cada when é uma condição */
+    | CASE FIMDELINHA { abrir_bloco_js(); entrar_case(0); } casos END
+        { $$ = $4; sair_case();
           guardar_declaracoes(fechar_bloco_js()); }
     ;
 
@@ -3260,6 +3868,11 @@ modificador  : instrucao IF expressao
                  { $$ = gerar_modificador($1, 0, $3); free($3); }
              | instrucao UNLESS expressao
                  { $$ = gerar_modificador($1, 1, $3); free($3); }
+             /* issue 29: x += 1 while cond, begin ... end until cond */
+             | instrucao WHILE expressao
+                 { $$ = gerar_laco_modificador($1, 0, $3); free($3); }
+             | instrucao UNTIL expressao
+                 { $$ = gerar_laco_modificador($1, 1, $3); free($3); }
              ;
 
 ternario     : expressao INTERROGACAO expressao DOIS_PONTOS expressao
@@ -3295,8 +3908,14 @@ repeticao : WHILE expressao entao
               }
           | FOR IDENTIFICADOR IN expressao entao
               {
-                  declarar_variavel($2);   /* issue 11: sem isso o x do corpo seria chamada x() */
+                  /* issue 11: sem isso o x do corpo seria chamada x(). Issue 29: no Ruby a variável do
+                   * for continua valendo depois do laço: o let sai antes dele (como em x = ... dentro de um if) */
+                  char *js_for = nome_js($2);
+                  int var_nova = !variavel_declarada($2);
+                  declarar_variavel($2);
                   abrir_bloco_js();
+                  if (var_nova) lista_add(&escopos[topo].pendentes, &escopos[topo].n_pendentes, js_for);
+                  free(js_for);
                   empilhar_contexto(CONTEXTO_LACO);
               }
               corpo END
@@ -3311,15 +3930,29 @@ repeticao : WHILE expressao entao
 
 controle : BREAK { $$ = trecho_expressao(gerar_break()); }
          | NEXT  { $$ = trecho_expressao(gerar_next()); }
+         | BREAK expressao { char *t = gerar_break_valor($2); free($2); $$ = trecho_expressao(t); }
+         | NEXT expressao  { char *t = gerar_next_valor($2); free($2); $$ = trecho_expressao(t); }
          | REDO  { $$ = trecho_expressao(gerar_redo()); }
+         | RETRY { usou_retry = 1; $$ = trecho_fluxo(strdup("throw rbRetry;")); }
          ;
 
 parametros_bloco : /* vazio */ { $$ = strdup(""); }
-                 | BARRA IDENTIFICADOR BARRA { $$ = nome_js($2); free($2); }
-                 | BARRA IDENTIFICADOR VIRGULA IDENTIFICADOR BARRA
-                     { char *a = nome_js($2), *b = nome_js($4);
-                       $$ = formatar("%s, %s", a, b); free(a); free(b); free($2); free($4); }
+                 | BARRA lista_param_bloco BARRA { $$ = $2; }
                  ;
+
+/* issue 29: |a|, |a, b|, |a, (b, c)|, |*resto|, |primeiro, *resto| */
+lista_param_bloco : param_bloco
+                  | lista_param_bloco VIRGULA param_bloco
+                      { $$ = formatar("%s, %s", $1, $3); free($1); free($3); }
+                  ;
+
+param_bloco : IDENTIFICADOR
+                { $$ = nome_js($1); free($1); }
+            | VEZES IDENTIFICADOR
+                { char *n = nome_js($2); $$ = formatar("...%s", n); free(n); free($2); }
+            | ABRE_PAR lista_param_bloco FECHA_PAR
+                { $$ = formatar("[%s]", $2); free($2); }
+            ;
 
 bloco : DO parametros_bloco
         {
@@ -3369,6 +4002,8 @@ vetor : ABRE_COL FECHA_COL
           { $$ = gerar_vetor($2); free($2); }
       | LISTA_PALAVRAS
           { $$ = gerar_palavras($1); free($1); }
+      | LISTA_SIMBOLOS    /* issue 29: %i[a b c] */
+          { $$ = gerar_lista_simbolos($1); free($1); }
       ;
 
 hash  : ABRE_CHAVE FECHA_CHAVE
@@ -3398,6 +4033,9 @@ par   : expressao SETA_HASH expressao
 
 indexacao : primario ABRE_COL expressao FECHA_COL
               { $$ = gerar_indexacao($1, $3); free($1); free($3); }
+          /* issue 29: "abc"[1, 2] e lista[0, 3] */
+          | primario ABRE_COL expressao VIRGULA expressao FECHA_COL
+              { $$ = formatar("rbIndice(%s, %s, %s)", $1, $3, $5); free($1); free($3); free($5); }
           ;
 
 /* ---- Issue 10: Ranges e iteração ----
@@ -3408,6 +4046,15 @@ intervalo : expressao PONTO_PONTO expressao
               { $$ = gerar_intervalo($1, $3, 0); free($1); free($3); }
           | expressao TRES_PONTOS expressao
               { $$ = gerar_intervalo($1, $3, 1); free($1); free($3); }
+          /* issue 29: (1..), (..5), lista[2..], lista[..2] */
+          | expressao PONTO_PONTO
+              { $$ = gerar_intervalo($1, "null", 0); free($1); }
+          | expressao TRES_PONTOS
+              { $$ = gerar_intervalo($1, "null", 1); free($1); }
+          | PONTO_PONTO expressao
+              { $$ = gerar_intervalo("null", $2, 0); free($2); }
+          | TRES_PONTOS expressao
+              { $$ = gerar_intervalo("null", $2, 1); free($2); }
           ;
 
 /* (adiantado pela issue 5) obj.metodo, obj.metodo(), obj.metodo(a, b) */
@@ -3465,30 +4112,12 @@ chamada_encadeada
         { $$ = gerar_chamada_metodo($1, $3, $5);
           free($1); free($3); free($5); }
 
-    /* Encadeamento: resultado de uma chamada pode receber outro método. */
-| chamada_encadeada PONTO IDENTIFICADOR bloco
-        { $$ = gerar_chamada_bloco($1, $3, NULL, $4);
-          free($1); free($3); free($4); }
+    /* issue 29: lista.(1) é lista.call(1) */
+    | primario PONTO ABRE_PAR FECHA_PAR
+        { $$ = gerar_chamada_metodo($1, "call", NULL); free($1); }
 
-    | chamada_encadeada PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR bloco
-        { $$ = gerar_chamada_bloco($1, $3, NULL, $6);
-          free($1); free($3); free($6); }
-
-    | chamada_encadeada PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR bloco
-        { $$ = gerar_chamada_bloco($1, $3, $5, $7);
-          free($1); free($3); free($5); free($7); }
-
-    | chamada_encadeada PONTO IDENTIFICADOR
-        { $$ = gerar_chamada_metodo($1, $3, NULL);
-          free($1); free($3); }
-
-    | chamada_encadeada PONTO IDENTIFICADOR ABRE_PAR FECHA_PAR
-        { $$ = gerar_chamada_metodo($1, $3, NULL);
-          free($1); free($3); }
-
-    | chamada_encadeada PONTO IDENTIFICADOR ABRE_PAR argumentos FECHA_PAR
-        { $$ = gerar_chamada_metodo($1, $3, $5);
-          free($1); free($3); free($5); }
+    | primario PONTO ABRE_PAR argumentos FECHA_PAR
+        { $$ = gerar_chamada_metodo($1, "call", $4); free($1); free($4); }
     ;
 
 
@@ -3500,17 +4129,43 @@ chamada_encadeada
  * linha depois do cabeçalho faz parte da regra (assim "def nome" e "def nome(a)"
  * não se confundem com uma instrução que começa em "("). */
 
-definicao_metodo
+/* o início do def é um símbolo só, para o def normal e o def de uma linha dividirem a mesma ação (issue 29) */
+inicio_def
     : DEF nome_metodo
-        { iniciar_metodo($2); }
+        { iniciar_metodo($2); $$ = $2; }
+    ;
+
+definicao_metodo
+    : inicio_def cabecalho_metodo FIMDELINHA corpo resgates alternativa garantia END
+        { $$ = gerar_metodo(corpo_do_metodo($4, $5, $6, $7)); free($1); }
+
+    /* issue 29: def f(x) = expr */
+    | inicio_def cabecalho_metodo IGUAL expressao
+        { $$ = gerar_metodo(corpo_do_metodo(trecho_expressao($4), NULL, NULL, NULL)); free($1); }
+    | inicio_def cabecalho_metodo IGUAL atribuicao   /* def initialize(v) = @v = v */
+        { $$ = gerar_metodo(corpo_do_metodo(trecho_atribuicao($4), NULL, NULL, NULL)); free($1); }
+    | inicio_def cabecalho_metodo IGUAL lancamento   /* def f = raise("x") */
+        { $$ = gerar_metodo(corpo_do_metodo($4, NULL, NULL, NULL)); free($1); }
+
+    /* issue 29: def objeto.nome (método só desse objeto) */
+    | DEF IDENTIFICADOR PONTO IDENTIFICADOR
+        { iniciar_metodo_singleton($2, $4); }
       cabecalho_metodo FIMDELINHA corpo resgates alternativa garantia END
-        { $$ = gerar_metodo(corpo_do_metodo($6, $7, $8, $9)); free($2); }
+        { $$ = gerar_metodo(corpo_do_metodo($8, $9, $10, $11)); free($2); free($4); }
+
+    /* issue 29: def self.nome(x) = expr */
+    | inicio_def_self cabecalho_metodo IGUAL expressao
+        { $$ = gerar_metodo(corpo_do_metodo(trecho_expressao($4), NULL, NULL, NULL)); free($1); }
 
     /* Métodos de classe: def self.nome */
-    | DEF SELF PONTO IDENTIFICADOR
-        { iniciar_metodo_classe($4); }
-      cabecalho_metodo FIMDELINHA corpo resgates alternativa garantia END
-        { $$ = gerar_metodo(corpo_do_metodo($8, $9, $10, $11)); free($4); }
+    | inicio_def_self cabecalho_metodo FIMDELINHA corpo resgates alternativa garantia END
+        { $$ = gerar_metodo(corpo_do_metodo($4, $5, $6, $7)); free($1); }
+    ;
+
+/* o início de def self.nome é um símbolo só, para o def normal e o de uma linha dividirem a ação */
+inicio_def_self
+    : DEF SELF PONTO IDENTIFICADOR
+        { iniciar_metodo_classe($4); $$ = $4; }
     ;
     
 cabecalho_metodo
@@ -3519,6 +4174,8 @@ cabecalho_metodo
     | ABRE_PAR FECHA_PAR
         { $$ = NULL; }
     | ABRE_PAR parametros FECHA_PAR
+        { $$ = NULL; }
+    | parametros          /* issue 29: def f a, b  (sem parênteses) */
         { $$ = NULL; }
     ;
 
@@ -3575,6 +4232,18 @@ chamada_sem_parenteses
     | IDENTIFICADOR argumentos bloco
         { $$ = gerar_chamada_funcao_bloco($1, $2, $3);
           free($1); free($2); free($3); }
+    | chamada_cmd
+    ;
+
+/* issue 29: $stdout.puts "a", lista.push 3, h.fetch :a, 0. Vale como instrução, depois de = e
+ * como argumento de puts, print e p (puts lista.join ", "); em outros lugares use parênteses. */
+chamada_cmd
+    : primario PONTO IDENTIFICADOR_CMD argumentos
+        { $$ = gerar_chamada_metodo($1, $3, $4);
+          free($1); free($3); free($4); }
+    | primario PONTO IDENTIFICADOR_CMD argumentos bloco
+        { $$ = gerar_chamada_bloco($1, $3, $4, $5);
+          free($1); free($3); free($4); free($5); }
     ;
 
 /* ---- Issue 12: Blocos, lambdas e procs ----
@@ -3651,6 +4320,12 @@ cabecalho_classe
             free($2);
             free($3);
         }
+    /* issue 29: module Nome */
+    | MODULE CONSTANTE FIMDELINHA
+        {
+            iniciar_modulo($2);
+            free($2);
+        }
     ;
 
 heranca
@@ -3684,9 +4359,36 @@ membro_classe : metodo_classe
               | IDENTIFICADOR ABRE_PAR lista_simbolos FECHA_PAR
                   { $$ = gerar_attr_reader($1, $3); free($1); free($3);
                     if (!$$) YYABORT; }
-              | IDENTIFICADOR CONSTANTE   /* issue 26: extend Forwardable */
+              | IDENTIFICADOR CONSTANTE   /* issue 26: extend Forwardable; issue 29: include Comparable */
                   { $$ = gerar_extend_membro($1, $2); free($1); free($2);
                     if (!$$) YYABORT; }
+              /* issue 29 */
+              | IDENTIFICADOR SELF    /* extend self */
+                  { $$ = gerar_extend_membro($1, "self"); free($1);
+                    if (!$$) YYABORT; }
+              | IDENTIFICADOR         /* private, protected, public, module_function */
+                  { $$ = gerar_modo_classe($1); free($1);
+                    if (!$$) YYABORT; }
+              | IDENTIFICADOR definicao_metodo   /* private def nome ... end */
+                  { $$ = aplicar_visibilidade_def($1, $2); free($1);
+                    if (!$$) YYABORT; }
+              | IDENTIFICADOR IDENTIFICADOR IDENTIFICADOR   /* alias novo velho */
+                  { $$ = gerar_alias($1, $2, $3); free($1); free($2); free($3);
+                    if (!$$) YYABORT; }
+              | IDENTIFICADOR SIMBOLO SIMBOLO               /* alias :novo :velho */
+                  { $$ = gerar_alias($1, $2, $3); free($1); free($2); free($3);
+                    if (!$$) YYABORT; }
+              | IDENTIFICADOR ABRE_PAR lista_simbolos FECHA_PAR bloco   /* define_method(:nome) { } */
+                  { $$ = gerar_define_method($1, $3, $5); free($1); free($3); free($5);
+                    if (!$$) YYABORT; }
+              | IDENTIFICADOR lista_simbolos bloco                      /* define_method :nome do ... end */
+                  { $$ = gerar_define_method($1, $2, $3); free($1); free($2); free($3);
+                    if (!$$) YYABORT; }
+              | VAR_INSTANCIA IGUAL expressao   /* @n = 5 no corpo da classe: variável da classe */
+                  { $$ = formatar("static _%s = %s;\n", $1 + 1, $3); free($1); free($3); }
+              | classe          /* classe ou módulo dentro de classe ou módulo */
+              | CLASS INSERE SELF FIMDELINHA { entrar_singleton(); } corpo_classe END
+                  { $$ = $6; sair_singleton(); }
               ;
 
 metodo_classe : definicao_metodo
@@ -3703,6 +4405,10 @@ lista_simbolos : SIMBOLO
 nome_metodo
     : IDENTIFICADOR
         { $$ = $1; }
+
+    /* issue 29: def <=>(o), def [](i), def -@ ... (o léxico entrega o texto do operador) */
+    | OPERADOR_METODO
+        { $$ = gerar_operador($1); free($1); }
 
     | MAIS
         { $$ = gerar_operador("+"); }
@@ -3732,6 +4438,16 @@ lancamento
             free(args);
             free($2);
             free($4);
+        }
+
+    /* raise(ArgumentError, "msg") */
+    | RAISE ABRE_PAR expressao VIRGULA expressao FECHA_PAR
+        {
+            char *args = formatar("%s, %s", $3, $5);
+            $$ = gerar_raise(args);
+            free(args);
+            free($3);
+            free($5);
         }
     ;
 
@@ -3886,6 +4602,11 @@ int main(int argc, char **argv) {
     if (!yyin) { perror(argv[1]); return 2; }
     saida = fopen(argv[2], "w");
     if (!saida) { perror(argv[2]); return 2; }
+    /* issue 29: private ou protected no programa liga a conferência de visibilidade nas chamadas */
+    { char linha[4096];
+      while (fgets(linha, sizeof linha, yyin))
+          if (strstr(linha, "private") || strstr(linha, "protected")) { usa_visibilidade = 1; break; }
+      rewind(yyin); }
     int codigo = yyparse();
     fclose(yyin);
     fclose(saida);

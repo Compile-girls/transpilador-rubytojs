@@ -19,10 +19,15 @@
 
 /* ---- estado do analisador (issue 1) ---- */
 static int ultimo = 0;        /* último token devolvido (0 = nenhum ainda) */
+static int penultimo = 0;     /* o token antes dele (issue 29) */
+static int ntok = 0;          /* quantos tokens já saíram (issue 29) */
+static int def_self_nome = -1; /* número do token que é o nome em def self.nome (issue 29) */
 static int fim_enviado = 0;   /* FIMARQUIVO já foi devolvido? */
 int aninhamento = 0;          /* profundidade de ( [ { abertos */
 static int chaves_abertas = 0; /* chaves usadas por blocos: permitem FIMDELINHA */
 static int ternarios = 0;     /* "?" ainda sem o ":" (issue 7) */
+static int cond_loop = 0;     /* depois de while/until/for: o "do" da mesma linha é o THEN (issue 29) */
+static int seguro_proximo = 0; /* depois de &.: o próximo nome é uma chamada que aceita nil (issue 29) */
 
 /* pilha das { abertas: 1 = bloco, 0 = hash (issue 9). Serve para o } saber se
  * fecha um bloco (chaves_abertas--) ou um hash */
@@ -30,7 +35,7 @@ static int ternarios = 0;     /* "?" ainda sem o ":" (issue 7) */
 static char pilha_chaves[MAX_CHAVES];
 static int  topo_chaves = 0;
 
-#define DEVOLVE(t) do { ultimo = (t); return (t); } while (0)
+#define DEVOLVE(t) do { penultimo = ultimo; ultimo = (t); ntok++; return (t); } while (0)
 
 /* depois do nome que vem após um ponto, volta ao estado anterior (issue 5) */
 #define SAI_METODO() do { if (YY_START == METODO) yy_pop_state(); } while (0)
@@ -80,12 +85,33 @@ static int termina_valor(int t) {
         case NUMERO_INTEIRO: case NUMERO_DECIMAL: case STRING: case STRING_FIM:
         case SIMBOLO: case VERDADEIRO: case FALSO: case NIL:
         case IDENTIFICADOR: case CONSTANTE: case VAR_INSTANCIA: case VAR_GLOBAL:
-        case VAR_CLASSE: case SELF: case END: case LISTA_PALAVRAS:
+        case VAR_CLASSE: case SELF: case END: case LISTA_PALAVRAS: case LISTA_SIMBOLOS:
         case FECHA_PAR: case FECHA_COL: case FECHA_CHAVE:
             return 1;
         default:
             return 0;
     }
+}
+
+/* 0xff, 0b101, 0o17: o texto do número em decimal (o JS em modo estrito não aceita 0o...) */
+static char *texto_base(const char *t) {
+    int base = (t[1] == 'x' || t[1] == 'X') ? 16 : (t[1] == 'b' || t[1] == 'B') ? 2 : 8;
+    char limpo[80]; int n = 0;
+    for (const char *c = t + 2; *c && n < 70; c++) if (*c != '_') limpo[n++] = *c;
+    limpo[n] = '\0';
+    char buf[40];
+    snprintf(buf, sizeof buf, "%llu", strtoull(limpo, NULL, base));
+    return strdup(buf);
+}
+
+/* nome depois de . ou &.: depois de &. leva o marcador \001 na frente (issue 29) */
+static char *nome_do_metodo(const char *t) {
+    if (!seguro_proximo) return strdup(t);
+    seguro_proximo = 0;
+    char *r = malloc(strlen(t) + 2);
+    r[0] = '\001';
+    strcpy(r + 1, t);
+    return r;
 }
 
 /* "x ? a :b" é ternário no Ruby, e não o símbolo :b: com um "?" aberto, um ":"
@@ -113,6 +139,11 @@ static int continua_linha(int t) {
         case MAIOR_IGUAL: case MENOR_IGUAL: case E_LOGICO: case OU_LOGICO:
         case NAO_LOGICO: case PONTO: case INSERE: case SETA_HASH:
         case INTERROGACAO: case DOIS_PONTOS:
+        /* issue 29 */
+        case VEZES_IGUAL: case DIVIDIDO_IGUAL: case ELEVADO_IGUAL: case RESTO_IGUAL:
+        case OU_IGUAL: case E_IGUAL: case COMPARA: case TRIPLO_IGUAL: case DESLOCA_D:
+        case CIRCUNFLEXO: case E_BIN: case AND_PAL: case OR_PAL: case NOT_PAL: case TIL:
+        case BARRA:
             return 1;
         default:
             return 0;
@@ -128,6 +159,7 @@ static int continua_linha(int t) {
 %x ESTADO_STRING
 %x INTERP
 %x METODO
+%x COMENTARIO_LONGO
 
 /* padrões com nome */
 DIGITO      [0-9]
@@ -157,6 +189,7 @@ ESPACO      [ \t]
                      || continua_linha(ultimo)) {
                      /* ignora */
                  } else {
+                     cond_loop = 0;
                      DEVOLVE(FIMDELINHA);
                  }
                }
@@ -167,9 +200,10 @@ ESPACO      [ \t]
 
   /* (issue 13) ; separa comandos na mesma linha: class Erro < StandardError; end.
    * Vale como uma quebra de linha, mas não se repete nem abre o arquivo. */
-";"            { if (ultimo != 0 && ultimo != FIMDELINHA) DEVOLVE(FIMDELINHA); }
+";"            { cond_loop = 0; if (ultimo != 0 && ultimo != FIMDELINHA) DEVOLVE(FIMDELINHA); }
 
-<INITIAL,METODO><<EOF>> {
+<INITIAL,METODO,COMENTARIO_LONGO><<EOF>> {
+                 BEGIN(INITIAL);
                  /* fecha o último comando (se faltou \n) e devolve
                   * FIMARQUIVO uma única vez; depois encerra (0) */
                  if (fim_enviado) yyterminate();
@@ -184,7 +218,30 @@ ESPACO      [ \t]
 
 "puts"         { DEVOLVE(PUTS); }
 "print"        { DEVOLVE(PRINT); }
-"p"            { DEVOLVE(P); }
+  /* p x, p(x), p [1]: a chamada. Um "p" sozinho (|p|, p = 5, p.nome, p + 1) é uma variável
+   * (issue 29). O texto depois do / só é espiado, mas conta para o casamento mais longo:
+   * "p if x" e "p and q" são a variável. */
+"p"/[ \t]+("if"|"unless"|"while"|"until"|"and"|"or"|"then"|"do"|"end"|"rescue"|"in"|"else"|"when")[^A-Za-z0-9_?!] {
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(IDENTIFICADOR);
+               }
+"p"/[ \t]*"("                       { DEVOLVE(P); }
+"p"/[ \t]+[A-Za-z_0-9"':@$\[(]      { DEVOLVE(P); }
+"p"/[ \t]+-[^ \t=]                  { DEVOLVE(P); }
+"p"/[ \t]+"%"[wWiIqQ]?[\[({<]       { DEVOLVE(P); }
+"p"/[ \t]+"!"[^ \t=]                 { DEVOLVE(P); }
+"p"/[ \t]+"*"[A-Za-z_]              { DEVOLVE(P); }
+  /* pp é o p (issue 29): pp x, pp(x) */
+"pp"/[ \t]+("if"|"unless"|"while"|"until"|"and"|"or"|"then"|"do"|"end"|"rescue"|"in"|"else"|"when")[^A-Za-z0-9_?!] {
+                 yylval.str = strdup(yytext);
+                 DEVOLVE(IDENTIFICADOR);
+               }
+"pp"/[ \t]*"("                      { DEVOLVE(P); }
+"pp"/[ \t]+[A-Za-z_0-9"':@$\[(]     { DEVOLVE(P); }
+"pp"/[ \t]+-[^ \t=]                 { DEVOLVE(P); }
+"pp"/[ \t]+"%"[wWiIqQ]?[\[({<]      { DEVOLVE(P); }
+"pp"/[ \t]+"!"[^ \t=]                { DEVOLVE(P); }
+"pp"/[ \t]+"*"[A-Za-z_]             { DEVOLVE(P); }
 
   /* 'aspas simples': uma peça só, sem interpolação */
 <INITIAL,INTERP>'([^'\\]|\\(.|\n))*' {
@@ -243,6 +300,16 @@ ESPACO      [ \t]
                  }
                  yylval.str = n;
                  DEVOLVE(NUMERO_INTEIRO);
+               }
+
+  /* issue 29: 0xff, 0b101, 0o17 e 1e3 */
+<INITIAL,INTERP>0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+ {
+                 yylval.str = texto_base(yytext);
+                 DEVOLVE(NUMERO_INTEIRO);
+               }
+<INITIAL,INTERP>{INTEIRO}[eE][-+]?{DIGITO}+ {
+                 yylval.str = texto_numero(yytext, 1);
+                 DEVOLVE(NUMERO_DECIMAL);
                }
 
 <INITIAL,INTERP>"+"    { DEVOLVE(MAIS); }
@@ -329,7 +396,7 @@ ESPACO      [ \t]
    * espiado, mas conta para o casamento mais longo. */
 <METODO>{MINUSCULA}{IDENT_CHAR}*/"!=" {
                  SAI_METODO();
-                 yylval.str = strdup(yytext);
+                 yylval.str = nome_do_metodo(yytext);
                  DEVOLVE(IDENTIFICADOR);
                }
 <INITIAL,INTERP>":"@?[A-Za-z_]{IDENT_CHAR}*/"!=" {
@@ -348,7 +415,7 @@ ESPACO      [ \t]
 <INITIAL,INTERP>"unless" { DEVOLVE(UNLESS); }
 <INITIAL,INTERP>"case"   { DEVOLVE(CASE); }
 <INITIAL,INTERP>"when"   { DEVOLVE(WHEN); }
-<INITIAL,INTERP>"then"   { DEVOLVE(THEN); }
+<INITIAL,INTERP>"then"   { cond_loop = 0; DEVOLVE(THEN); }
 <INITIAL,INTERP>"end" { DEVOLVE(END); }
 
   /* ternário. O ? de um nome (x.empty?) é lido pelas regras de IDENTIFICADOR,
@@ -358,14 +425,16 @@ ESPACO      [ \t]
 
   /* ---- Issue 8: Repetições ----
    * tokens: WHILE, UNTIL, FOR, IN, DO, BREAK, NEXT, REDO, BARRA */
-<INITIAL,INTERP>"while"  { DEVOLVE(WHILE); }
-<INITIAL,INTERP>"until"  { DEVOLVE(UNTIL); }
-<INITIAL,INTERP>"for"    { DEVOLVE(FOR); }
+<INITIAL,INTERP>"while"  { cond_loop = 1; DEVOLVE(WHILE); }
+<INITIAL,INTERP>"until"  { cond_loop = 1; DEVOLVE(UNTIL); }
+<INITIAL,INTERP>"for"    { cond_loop = 1; DEVOLVE(FOR); }
 <INITIAL,INTERP>"in"     { DEVOLVE(IN); }
-<INITIAL,INTERP>"do"     { DEVOLVE(DO); }
+  /* while x do ... end e for i in 1..3 do ... end: o do é o THEN (issue 29) */
+<INITIAL,INTERP>"do"     { if (cond_loop) { cond_loop = 0; DEVOLVE(THEN); } DEVOLVE(DO); }
 <INITIAL,INTERP>"break"  { DEVOLVE(BREAK); }
 <INITIAL,INTERP>"next"   { DEVOLVE(NEXT); }
 <INITIAL,INTERP>"redo"   { DEVOLVE(REDO); }
+<INITIAL,INTERP>"retry"  { DEVOLVE(RETRY); }   /* issue 29 */
 <INITIAL,INTERP>"|"      { DEVOLVE(BARRA); }
 
   /* (as chaves { } da issue 8 ficam na issue 9, junto com o hash) */
@@ -469,11 +538,12 @@ ESPACO      [ \t]
    * regras, e o nome sai como IDENTIFICADOR. */
 
 <INITIAL,INTERP>"class"  { DEVOLVE(CLASS); }
+<INITIAL,INTERP>"module" { DEVOLVE(MODULE); }   /* issue 29 */
 <INITIAL,INTERP>"self"   { DEVOLVE(SELF); }
 
   /* def self.criar: o def entra no estado METODO e o self vira SELF só quando vem
    * um ponto logo depois (def self.x); o ponto é lido a seguir, como em obj.x */
-<METODO>"self"/"."       { SAI_METODO(); DEVOLVE(SELF); }
+<METODO>"self"/"."       { SAI_METODO(); def_self_nome = (ultimo == DEF) ? ntok + 3 : -1; DEVOLVE(SELF); }
 
   /* @nome: o texto vai COM o @ (gerar_atribuicao usa o @ para saber que é uma
    * variável de instância). :@nome, como símbolo, é lido pela regra de SIMBOLO. */
@@ -486,7 +556,8 @@ ESPACO      [ \t]
    * Palavras reservadas para tratamento de exceções. */
 
 <INITIAL,INTERP>"begin"  { DEVOLVE(BEGIN_BLOCO); }
-<INITIAL,INTERP>"rescue" { DEVOLVE(RESCUE); }
+  /* rescue no começo da linha abre a cláusula; no meio da linha é o modificador (x rescue y, issue 29) */
+<INITIAL,INTERP>"rescue" { if (ultimo == 0 || ultimo == FIMDELINHA) DEVOLVE(RESCUE); DEVOLVE(RESCUE_MOD); }
 <INITIAL,INTERP>"ensure" { DEVOLVE(ENSURE); }
 <INITIAL,INTERP>"raise"  { DEVOLVE(RAISE); }
 
@@ -524,6 +595,60 @@ ESPACO      [ \t]
                  DEVOLVE(VAR_CLASSE);
                }
 
+  /* ---- Issue 29: operadores e formas que faltavam ----
+   * tokens: VEZES_IGUAL DIVIDIDO_IGUAL ELEVADO_IGUAL RESTO_IGUAL OU_IGUAL E_IGUAL,
+   *   COMPARA (<=>), TRIPLO_IGUAL (===), DESLOCA_D (>>), CIRCUNFLEXO (^), TIL (~),
+   *   E_BIN (a & b), PONTO_SEGURO (&.), AND_PAL OR_PAL NOT_PAL (and, or, not),
+   *   LISTA_SIMBOLOS (%i[a b])
+   * O Flex escolhe o casamento mais longo: **= vence ** e *=, <=> vence <=. */
+
+<INITIAL,INTERP>"**="  { DEVOLVE(ELEVADO_IGUAL); }
+<INITIAL,INTERP>"*="   { DEVOLVE(VEZES_IGUAL); }
+<INITIAL,INTERP>"/="   { DEVOLVE(DIVIDIDO_IGUAL); }
+<INITIAL,INTERP>"%="   { DEVOLVE(RESTO_IGUAL); }
+<INITIAL,INTERP>"||="  { DEVOLVE(OU_IGUAL); }
+<INITIAL,INTERP>"&&="  { DEVOLVE(E_IGUAL); }
+<INITIAL,INTERP>"<=>"  { DEVOLVE(COMPARA); }
+<INITIAL,INTERP>"==="  { DEVOLVE(TRIPLO_IGUAL); }
+<INITIAL,INTERP>">>"   { DEVOLVE(DESLOCA_D); }
+<INITIAL,INTERP>"^"    { DEVOLVE(CIRCUNFLEXO); }
+<INITIAL,INTERP>"~"    { DEVOLVE(TIL); }
+
+  /* a & b (com espaço depois) é a conta; &:sym e &bloco, colados, são o bloco passado */
+<INITIAL,INTERP>"&"/[ \t] { DEVOLVE(E_BIN); }
+
+  /* a&.nome: só chama se a não é nil. O nome seguinte leva o marcador \001. */
+<INITIAL,INTERP>"&."   { yy_push_state(METODO); seguro_proximo = 1; DEVOLVE(PONTO); }
+
+<INITIAL,INTERP>"and"  { DEVOLVE(AND_PAL); }
+<INITIAL,INTERP>"or"   { DEVOLVE(OR_PAL); }
+<INITIAL,INTERP>"not"  { DEVOLVE(NOT_PAL); }
+
+  /* lista.(1) é lista.call(1) */
+<METODO>"("            { SAI_METODO(); aninhamento++; DEVOLVE(ABRE_PAR); }
+
+  /* :+, :<=>, :[] ... (reduce(:+), sort_by(&:-@)); no ternário "a ? b :-c" o : é do ?: */
+<INITIAL,INTERP>":"("<=>"|"==="|"=="|"!="|"<="|">="|"<<"|">>"|"**"|"[]="|"[]"|"+"|"-"|"*"|"/"|"%"|"<"|">"|"&"|"|"|"^"|"~"|"!") {
+                 if (dois_pontos_do_ternario()) { yyless(1); DEVOLVE(DOIS_PONTOS); }
+                 yylval.str = strdup(yytext + 1);
+                 DEVOLVE(SIMBOLO);
+               }
+
+  /* %i[a b c]: lista de símbolos */
+<INITIAL,INTERP>"%i"(\[[^\]]*\]|\([^)]*\)) {
+                 if (termina_valor(ultimo)) { yyless(1); DEVOLVE(RESTO); }
+                 yylval.str = texto_palavras(yytext, yyleng);
+                 DEVOLVE(LISTA_SIMBOLOS);
+               }
+
+  /* $0 e $PROGRAM_NAME: o nome do programa */
+<INITIAL,INTERP>"$0"|"$PROGRAM_NAME"|"__FILE__"   { yylval.str = strdup("$PROGRAM_NAME"); DEVOLVE(VAR_GLOBAL); }
+
+  /* =begin ... =end: comentário de várias linhas */
+^"=begin"[^\n]*        { BEGIN(COMENTARIO_LONGO); }
+<COMENTARIO_LONGO>^"=end"[^\n]* { BEGIN(INITIAL); }
+<COMENTARIO_LONGO>[^\n]+|\n     { /* ignorado */ }
+
   /* ---- Issue 4: IDENTIFICADOR e CONSTANTE ----
    * Ficam aqui embaixo DE PROPÓSITO. Palavras reservadas (if, def, end, true...)
    * também casam com o padrão de identificador, e num empate de tamanho o Flex
@@ -555,8 +680,48 @@ ESPACO      [ \t]
     DEVOLVE(IGUAL_IGUAL);
 }
 
+  /* Issue 29: os outros operadores como nome de método (def <=>(o), def [](i), def -@).
+   * O texto vai para a gramática, que o converte em op_comparar, op_indice... (gerar_operador). */
+<METODO>"[]="|"[]"|"<=>"|"==="|"!="|"<="|">="|"<<"|">>"|"**"|"+@"|"-@"|"!"|"~"|"*"|"/"|"%"|"<"|">"|"&"|"|"|"^" {
+    SAI_METODO();
+    yylval.str = strdup(yytext);
+    DEVOLVE(OPERADOR_METODO);
+}
 
-<METODO>{MINUSCULA}{IDENT_CHAR}*[?!]   { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+  /* Issue 29: def nome=(v) e def self.nome=(v): o = faz parte do nome do método setter.
+   * Em qualquer outro lugar (obj.x=(1)) o = fica de fora. */
+<METODO>{MINUSCULA}{IDENT_CHAR}*"="/"(" {
+    if (ultimo == DEF || (ultimo == PONTO && penultimo == SELF)) {
+        SAI_METODO();
+        yylval.str = strdup(yytext);
+        DEVOLVE(IDENTIFICADOR);
+    }
+    yyless(yyleng - 1);
+    SAI_METODO();
+    yylval.str = nome_do_metodo(yytext);
+    DEVOLVE(IDENTIFICADOR);
+}
+
+
+  /* Issue 29: objeto.metodo argumento, sem parênteses ($stdout.puts "a", lista.push 3). Depois de um
+   * ponto, um nome seguido de espaço e do começo de um valor (aspas, número, letra, @, $, :simbolo)
+   * é IDENTIFICADOR_CMD. Se o que vem depois for if, and, do, end... o nome é comum. O texto depois
+   * do nome é devolvido com yyless; num def (def nome a, b) e em def self.nome o nome é comum. */
+<METODO>{MINUSCULA}{IDENT_CHAR}*[?!]?[ \t]+("if"|"unless"|"while"|"until"|"and"|"or"|"not"|"then"|"do"|"end"|"rescue"|"in"|"else"|"elsif"|"when"|"ensure")[^A-Za-z0-9_?!] {
+                 yyless(strcspn(yytext, " \t"));
+                 SAI_METODO();
+                 yylval.str = nome_do_metodo(yytext);
+                 DEVOLVE(IDENTIFICADOR);
+               }
+<METODO>{MINUSCULA}{IDENT_CHAR}*[?!]?[ \t]+(["'0-9@$A-Za-z_]|":"[A-Za-z_"]) {
+                 yyless(strcspn(yytext, " \t"));
+                 SAI_METODO();
+                 yylval.str = nome_do_metodo(yytext);
+                 { int rb_tk = (ultimo == PONTO && ntok + 1 != def_self_nome) ? IDENTIFICADOR_CMD : IDENTIFICADOR;
+                   DEVOLVE(rb_tk); }
+               }
+
+<METODO>{MINUSCULA}{IDENT_CHAR}*[?!]   { SAI_METODO(); yylval.str = nome_do_metodo(yytext); DEVOLVE(IDENTIFICADOR); }
 
   /* (issue 11) par?(4) e salvar!(x): o ? ou ! colado no nome faz parte dele, como
    * no Ruby. Não vale se vier um = depois, para a.size!=0 continuar sendo !=.
@@ -565,12 +730,12 @@ ESPACO      [ \t]
                  yylval.str = strdup(yytext);
                  DEVOLVE(IDENTIFICADOR);
                }
-<INITIAL,INTERP,METODO>"empty?"        { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
-<INITIAL,INTERP,METODO>"block_given?"  { SAI_METODO(); yylval.str = strdup(yytext); DEVOLVE(IDENTIFICADOR); }
+<INITIAL,INTERP,METODO>"empty?"        { SAI_METODO(); yylval.str = nome_do_metodo(yytext); DEVOLVE(IDENTIFICADOR); }
+<INITIAL,INTERP,METODO>"block_given?"  { SAI_METODO(); yylval.str = nome_do_metodo(yytext); DEVOLVE(IDENTIFICADOR); }
 
 <INITIAL,INTERP,METODO>{MINUSCULA}{IDENT_CHAR}* {
                  SAI_METODO();
-                 yylval.str = strdup(yytext);
+                 yylval.str = nome_do_metodo(yytext);
                  DEVOLVE(IDENTIFICADOR);
                }
 

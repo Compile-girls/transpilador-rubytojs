@@ -116,7 +116,7 @@ t('ancestors', () => { class MeuErro extends rt.StandardError {} assert.deepStri
   await t('ractor', async () => assert.strictEqual(await new rt.RbRactor((a) => a * 2, 4).value(), 8));
   await t('ractor copia os argumentos (Array e Hash)', async () => { const l = [1, [2]]; const h = RbHash.de([['a', [1]]]); const r = new rt.RbRactor((x, y) => { x.push(9); x[1].push(9); y.get('a').push(9); return x.length; }, l, h); assert.strictEqual(await r.value(), 3); assert.deepStrictEqual(l, [1, [2]]); assert.deepStrictEqual(h.get('a'), [1]); });
   await t('equal? (identidade) e $stdin', () => { const a = [1]; assert.strictEqual(rt.rbChamar(a, 'equal?', a), true); assert.strictEqual(rt.rbChamar(a, 'equal?', [1]), false); assert.strictEqual(typeof rt.rbStdin.gets, 'function'); });
-  await t('times', () => { assert.deepStrictEqual(rt.rbVezes(3, (i) => i), [0, 1, 2]); assert.deepStrictEqual(rt.rbChamar(3, 'times'), [0, 1, 2]); });
+  await t('times', () => { assert.strictEqual(rt.rbVezes(3, (i) => i), 3); assert.deepStrictEqual(rt.rbChamar(3, 'times'), [0, 1, 2]); });
   await t('async: wait devolve o valor; o Async espera as filhas', async () => { const ordem = []; await rt.rbAsync(async (p) => { const a = p.async(async () => { await p.sleep(0.02); ordem.push('a'); return 5; }); p.async(async (t) => { await t.sleep(0.04); ordem.push('b'); }); assert.strictEqual(await rt.rbChamar(a, 'wait'), 5); ordem.push('esperou'); }); assert.deepStrictEqual(ordem, ['a', 'esperou', 'b']); });
   // issue 2 (saída)
   const antes = process.stdout.write.bind(process.stdout); let buf = '';
@@ -124,8 +124,48 @@ t('ancestors', () => { class MeuErro extends rt.StandardError {} assert.deepStri
   rt.rbPuts(); rt.rbPuts('a', [1, [2]], null); rt.rbPrint('x', 1); rt.rbP('s', rbFloat(2));
   process.stdout.write = antes;
   t('puts/print/p', () => assert.strictEqual(buf, '\na\n1\n2\n\nx1"s"\n2.0\n'));
+  // issue 29: classes, módulos e visibilidade
+  t('private e protected com objeto explícito', () => {
+    class Conta { saldo() { return 1; } segredo() { return 2; } interno() { return 3; } }
+    Conta.rbVisibilidade = { segredo: 'protected', interno: 'private' };
+    const a = new Conta(), b = new Conta();
+    assert.strictEqual(rt.rbChamarEx(a, b, 'segredo'), 2);          // protected: de dentro da classe
+    assert.throws(() => rt.rbChamarEx({}, b, 'segredo'), rt.NoMethodError);
+    assert.throws(() => rt.rbChamarEx(a, b, 'interno'), rt.NoMethodError);
+    assert.strictEqual(rt.rbChamarEx(a, a, 'interno'), 3);
+    assert.strictEqual(rt.rbChamarEx(null, b, 'saldo'), 1);
+    assert.strictEqual(rt.rbChamar(b, 'respond_to?', rt.rbSimbolo('interno')), false);
+  });
+  t('include, extend, alias e define_method', () => {
+    class Mod { oi() { return 'oi'; } }
+    class Cls { }
+    rt.rbIncluirModulo(Cls, Mod);
+    assert.strictEqual(new Cls().oi(), 'oi');
+    assert.strictEqual(rt.rbChamar(Cls, 'include?', Mod), true);
+    rt.rbAlias(Cls, 'ola', 'oi'); assert.strictEqual(new Cls().ola(), 'oi');
+    rt.rbDefinirMetodo(Cls, 'dobro', function (x) { return x * 2; }); assert.strictEqual(new Cls().dobro(4), 8);
+    const o = rt.rbExtender({}, Mod); assert.strictEqual(o.oi(), 'oi');
+  });
+  t('Comparable a partir de <=>', () => {
+    class V { constructor(n) { this.n = n; } op_comparar(o) { return this.n < o.n ? -1 : this.n > o.n ? 1 : 0; } }
+    rt.rbIncluirModulo(V, rt.Comparable);
+    assert.strictEqual(rt.rbMaior(new V(2), new V(1)), true);
+    assert.strictEqual(rt.rbIgual(new V(2), new V(2)), true);
+    assert.strictEqual(rt.rbChamar(new V(5), 'between?', new V(1), new V(9)), true);
+  });
+  t('classe embutida reaberta', () => {
+    class Tmp { gritar() { return this.toUpperCase() + '!'; } }
+    rt.rbReabrirBuiltin('String', Tmp);
+    assert.strictEqual(rt.rbChamar('oi', 'gritar'), 'OI!');
+  });
+  t('lazy, break com valor e rand', () => {
+    const l = rt.rbChamar(new rt.RbRange(1, new RbFloat(Infinity)), 'lazy');
+    assert.deepStrictEqual(l.map((x) => x * 2).select((x) => x % 3 === 0).first(2), [6, 12]);
+    assert.strictEqual(rt.rbCada([1, 2, 3], (x) => { if (x === 2) throw rt.rbBreakCom(20); }), 20);
+    assert.ok(rt.rand(10) < 10);
+  });
   // exports: tudo que o MAPA lista existe
-  const lista = 'rbPuts rbPrint rbP rbToS RbFloat rbFloat rbDividir rbResto rbMultiplicar rbPotencia rbNegar RbSimbolo rbSimbolo rbInspect rbClasse rbVerdadeiro rbIgual rbCasa RbHash rbIndice rbDefinirIndice rbPrimeiro rbTamanho rbJuntar rbInserir rbIncluir rbRemover rbDup rbTomar RbRange rbCobre rbEntre rbVazio rbCada rbMapear rbSelecionar rbRejeitar rbContar rbSomar rbShift rbFormat rbMax rbGets rbChomp rbStrip rbSplit rbParaI rbParaF rbDowncase rbUpcase rbTr rbBlocoSimbolo rbMetodo rbHashComPadrao rbSomarOp rbSubtrairOp ArgumentError RbTypeError rbConverterFloat RuntimeError StandardError rbAncestrais RbFiber rbLoop rbLoopAsync RbThread rbSleep rbRelogio Process RbMutex RbTarefa rbAsync rbVezes rbBlocoAsync RbRactor rbStdin FiberError RbClasse RbRetorno ZeroDivisionError rbBreak rbChamar rbClasseNomeada rbKw rbKwObrigatorio rbKwResto rbKwVerificar rbMetodos rbRaise rbRedo rbSepararKw'.split(' ');
+  const lista = 'rbPuts rbPrint rbP rbToS RbFloat rbFloat rbDividir rbResto rbMultiplicar rbPotencia rbNegar RbSimbolo rbSimbolo rbInspect rbClasse rbVerdadeiro rbIgual rbCasa RbHash rbIndice rbDefinirIndice rbPrimeiro rbTamanho rbJuntar rbInserir rbIncluir rbRemover rbDup rbTomar RbRange rbCobre rbEntre rbVazio rbCada rbMapear rbSelecionar rbRejeitar rbContar rbSomar rbShift rbFormat rbMax rbGets rbChomp rbStrip rbSplit rbParaI rbParaF rbDowncase rbUpcase rbTr rbBlocoSimbolo rbMetodo rbHashComPadrao rbSomarOp rbSubtrairOp ArgumentError RbTypeError rbConverterFloat RuntimeError StandardError rbAncestrais RbFiber rbLoop rbLoopAsync RbThread rbSleep rbRelogio Process RbMutex RbTarefa rbAsync rbVezes rbBlocoAsync RbRactor rbStdin FiberError RbClasse RbRetorno ZeroDivisionError rbBreak rbChamar rbClasseNomeada rbKw rbKwObrigatorio rbKwResto rbKwVerificar rbMetodos rbRaise rbRedo rbSepararKw rbChamarEx rbIncluirModulo rbExtender rbAlias rbDefinirMetodo rbReabrir rbReabrirBuiltin rbBreakCom RbLazy rand srand printf putc pp exit abort rbSeguro rbResgatar rbDesempacotar rbAtribuirAttr rbMutar rbBig NoMethodError'.split(' ');
   t('exports completos', () => { const falta = lista.filter((n) => !(n in rt)); assert.deepStrictEqual(falta, []); });
   console.log(process.exitCode ? 'COM FALHAS' : 'OK: ' + ok + ' verificações');
 })();
