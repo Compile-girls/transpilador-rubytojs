@@ -2,7 +2,7 @@
 
 Transpilador de Ruby para JavaScript feito com Flex e Bison, para a disciplina de Compiladores. Ele lê um arquivo `.rb` e gera um `.js` que roda no Node.js. O `.js` usa o runtime `src/ruby_runtime.js`, que reproduz o comportamento do Ruby (impressão de `Float`, `nil` e hashes, exceções, threads, fibers...).
 
-Os 18 programas de exemplo da disciplina geram um `.js` que roda e imprime o mesmo que o Ruby. O relatório do teste está em [tests/relatorio-issue-25.md](tests/relatorio-issue-25.md). O transpilador **não cobre todo o Ruby**: veja [Limitações conhecidas](#limitações-conhecidas).
+Os 18 programas de exemplo da disciplina foram transpilados para JavaScript e executados com sucesso no Node.js por meio de um executor próprio. O relatório do teste está em [tests/relatorio-issue-25.md](tests/relatorio-issue-25.md). O transpilador **não cobre todo o Ruby**: veja [Limitações conhecidas](#limitações-conhecidas).
 
 ## Requisitos
 
@@ -70,18 +70,37 @@ Object.assign(globalThis, require('../src/ruby_runtime.js'));
 
 ## Testes
 
+Execute os comandos a partir da pasta raiz do projeto (`transpilador-rubytojs`):
+
 ```bash
-bash tests/run_exemplos.sh    # compila e testa cada programa de tests/exemplos
-node tests/runtime_smoke.js   # testa o runtime
+bash tests/run_exemplos.sh    # compila e testa os 50 exemplos criados durante o desenvolvimento
+bash tests/run_origem.sh      # compila e executa os 18 exemplos originais da disciplina
+node tests/runtime_smoke.js   # executa os testes do runtime
 ```
 
-O `run_exemplos.sh` transpila cada `tests/exemplos/*.rb`, roda no Node e compara com o `.out` ao lado. Se o `ruby` estiver instalado, compara também com a execução original. Alguns testes só passam contra o Ruby se ele for recente o bastante:
+Os 50 exemplos de `tests/exemplos/` foram desenvolvidos para testar diferentes funcionalidades e casos do transpilador. O `run_exemplos.sh` transpila cada arquivo Ruby, executa o JavaScript no Node.js e compara a saída com o `.out` correspondente. Se o Ruby estiver instalado, também compara com a execução original.
 
-- `13_arrays_hashes` usa `{ a:, b: }`, que exige Ruby 3.1 ou mais.
+Os 18 arquivos de `tests/origem/` são os exemplos fornecidos e desenvolvidos anteriormente para a disciplina, utilizados para verificar o funcionamento do transpilador com esses programas. O `run_origem.sh` transpila e executa os arquivos no Node.js. Por padrão, utiliza entradas predefinidas para os exemplos que solicitam dados. Para responder diretamente pelo terminal, use:
+
+```bash
+bash tests/run_origem.sh --interativo
+```
+
+Para executar apenas um exemplo, informe seu nome após `--arquivo`:
+
+```bash
+bash tests/run_origem.sh --arquivo condicionais
+```
+
+O executor dos exemplos originais verifica se os programas foram transpilados e executados sem erros, mas não compara automaticamente suas saídas com as do Ruby original.
+
+Alguns testes dos exemplos numerados dependem da versão do Ruby:
+
+- `13_arrays_hashes` usa `{ a:, b: }`, que exige Ruby 3.1 ou superior.
 - `23_async` exige a gem `async`.
-- `24_ractors` usa `Ractor#value`, que existe no Ruby 3.5 ou mais.
+- `24_ractors` usa `Ractor#value`, disponível em versões mais recentes do Ruby.
 
-Se o repositório estiver com quebra de linha CRLF (checkout no Windows), o `run_exemplos.sh` não roda como está: ele precisa de LF. Para rodar assim mesmo, teste numa cópia com LF:
+Se o repositório estiver com quebra de linha CRLF (checkout no Windows), o `run_exemplos.sh` pode não funcionar. Para executá-lo em uma cópia temporária convertida para LF:
 
 ```bash
 T=$(mktemp -d) && cp -r src tests "$T/" && find "$T" -type f \( -name '*.rb' -o -name '*.out' -o -name '*.in' -o -name '*.sh' -o -name '*.y' -o -name '*.l' -o -name '*.js' \) -exec sed -i 's/\r$//' {} + && bash "$T/tests/run_exemplos.sh"; rm -rf "$T"
@@ -197,10 +216,14 @@ O `.js` é gerado, mas o Node para com `undefined method 'x' for ...` ou `Refere
 - `src/ruby2js.l`: léxico (Flex)
 - `src/ruby2js.y`: gramática (Bison) e geração do JavaScript
 - `src/ruby_runtime.js`: runtime usado pelo JavaScript gerado
-- `tests/exemplos/`: programas Ruby de teste (`.rb`), com a saída esperada (`.out`) e a entrada (`.in`), quando há
-- `tests/run_exemplos.sh`: roda os programas de `tests/exemplos`
+- `tests/exemplos/`: 50 programas Ruby de teste criados durante o desenvolvimento, com a saída esperada (`.out`) e a entrada (`.in`), quando há
+- `tests/run_exemplos.sh`: roda os 50 programas de `tests/exemplos`
+- `tests/origem/`: 18 programas originais desenvolvidos anteriormente para a disciplina
+- `tests/run_origem.sh`: roda os 18 programas de `tests/origem`
+- `tests/entradas/origem/`: entradas predefinidas para os programas originais que solicitam dados
+- `tests/testes_avulsos/`: testes pontuais realizados durante o desenvolvimento
 - `tests/runtime_smoke.js`: testes do runtime
-- `tests/relatorio-issue-25.md`: relatório do teste dos 18 exemplos da disciplina
+- `tests/relatorio-issue-25.md`: relatório dos testes dos 18 exemplos originais da disciplina
 
 ## Licença
 
