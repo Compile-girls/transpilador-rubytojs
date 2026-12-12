@@ -23,6 +23,8 @@ void yyerror(const char *mensagem);
 
 static FILE *saida = NULL;   /* arquivo .js de saída (aberto em main) */
 static int usa_temporario = 0;   /* o programa tem && ou || (issue 6) */
+static char **globais = NULL;    /* as $globais usadas, declaradas no começo (issue 23) */
+static int n_globais = 0;
 
 
 /* ==================== 1. FUNÇÕES EM C ==================== */
@@ -71,11 +73,20 @@ char *indentar(const char *texto) {
  * (CommonJS não aceita await no topo do arquivo) */
 void emitir_programa(const char *corpo) {
     char *indentado = indentar(corpo);
+    /* (issue 23) let $a = null, $b = null;  o Ruby devolve nil para uma global sem valor */
+    char *declaracao_globais = strdup("");
+    for (int i = 0; i < n_globais; i++) {
+        char *novo = formatar("%s%s%s = null", declaracao_globais, i ? ", " : "  let ", globais[i]);
+        free(declaracao_globais);
+        declaracao_globais = novo;
+    }
     fprintf(saida, "'use strict';\n");
     fprintf(saida, "Object.assign(globalThis, require('../src/ruby_runtime.js'));\n\n");
-    fprintf(saida, "(async () => {\n%s%s})();\n",
+    fprintf(saida, "(async () => {\n%s%s%s%s})();\n",
             usa_temporario ? "  let rb$t;   // valor da esquerda em && e ||\n" : "",
+            declaracao_globais, n_globais ? ";\n" : "",
             indentado);
+    free(declaracao_globais);
     free(indentado);
 }
 
@@ -289,6 +300,8 @@ typedef struct {
     char  *base;             /* superclasse, ou NULL */
     char **constantes;       /* LIMITE = 3 no corpo da classe */
     int    n_constantes;
+    char **vars;             /* @@total, sem o @@ (issue 23) */
+    int    n_vars;
 } Classe;
 
 #define MAX_CLASSES 64
@@ -323,6 +336,17 @@ char *gerar_var_instancia(const char *nome) {
     return formatar("this._%s", nome[0] == '@' ? nome + 1 : nome);
 }
 
+/* (issue 23) $x, @@x e @x como alvo ou valor: o texto vem do léxico com o prefixo.
+ * Devolve o JS, ou NULL se for uma variável comum. */
+char *gerar_global(const char *nome);
+char *gerar_var_classe(const char *nome);
+static char *variavel_especial(const char *nome) {
+    if (nome[0] == '$') return gerar_global(nome);
+    if (nome[0] == '@' && nome[1] == '@') return gerar_var_classe(nome);
+    if (nome[0] == '@') return gerar_var_instancia(nome);
+    return NULL;
+}
+
 /* uso de uma variável dentro de uma expressão (dentro de uma classe, a
  * constante da classe vira Classe.NOME) */
 char *gerar_variavel(const char *nome) {
@@ -355,8 +379,9 @@ static void marcar_lambda_async(const char *nome, const char *expr) {
  *   1ª vez dentro de if/while/begin: sai só "nome = expr" e o nome vai para a
  *   lista de pendentes; o "let nome;" é posto antes do bloco por fechar_bloco_js() */
 char *gerar_atribuicao(const char *nome, const char *expr) {
-    if (nome[0] == '@') {   /* (issue 13) @x = expr: propriedade do objeto, sem let */
-        char *v = gerar_var_instancia(nome);
+    if (nome[0] == '@' || nome[0] == '$') {   /* (issue 13) @x = expr: propriedade do objeto, sem let;
+                                               * (issue 23) $x e @@x também não levam let */
+        char *v = variavel_especial(nome);
         char *i = formatar("%s = %s", v, expr);
         free(v);
         return i;
@@ -388,8 +413,9 @@ char *gerar_atribuicao(const char *nome, const char *expr) {
  * sai "let nome = rbSomarOp(null, expr)" e o runtime lança o erro. */
 char *gerar_atribuicao_composta(const char *nome, const char *op, const char *expr) {
     const char *funcao = strcmp(op, "+") == 0 ? "rbSomarOp" : "rbSubtrairOp";
-    if (nome[0] == '@') {   /* (issue 13) @x += expr  ->  this._x = rbSomarOp(this._x, expr) */
-        char *v = gerar_var_instancia(nome);
+    if (nome[0] == '@' || nome[0] == '$') {   /* (issue 13) @x += expr  ->  this._x = rbSomarOp(this._x, expr)
+                                               * (issue 23) $x e @@x, igual */
+        char *v = variavel_especial(nome);
         char *i = formatar("%s = %s(%s, %s)", v, funcao, v, expr);
         free(v);
         return i;
@@ -2390,9 +2416,59 @@ char *gerar_ractor(const char *args, const char *bloco) {
     return r;
 }
 
-/* Issue 23 */
-char *gerar_global(void) { return NULL; }
-char *gerar_var_classe(void) { return NULL; }
+/* ---- Issue 23: Referências e escopos ----
+ *
+ *   $total = 0          ->  $total = 0;      (let $total = null; no começo do programa)
+ *   $stdin.gets || ""   ->  rbStdin.gets()...  ($stdin é do runtime)
+ *   @@total             ->  Conta._total     (a propriedade static da classe)
+ *   @@total = 0         ->  static _total = 0;       (no corpo da classe)
+ *
+ * Variável de classe: o nome da classe vem de classe_atual (iniciar_classe). O _
+ * é obrigatório, como em @x: um def self.total vira o método static total() e
+ * um static total esconderia esse método. A variável fica na classe em que
+ * nasceu (a atual ou uma superclasse), porque no Ruby as subclasses
+ * compartilham a mesma @@total.
+ * Referências: array e hash já são objetos do JS, então b = a continua sendo a
+ * mesma lista nas duas variáveis; b = outra coisa só troca a variável. */
+
+/* $nome -> $nome. $stdin é o rbStdin do runtime. */
+char *gerar_global(const char *nome) {
+    if (strcmp(nome, "$stdin") == 0) return strdup("rbStdin");
+    if (!lista_tem(globais, n_globais, nome)) lista_add(&globais, &n_globais, nome);
+    return strdup(nome);
+}
+
+/* a classe dona de @@nome: a atual ou a primeira superclasse que já a tem; se
+ * ninguém tem, nasce na atual */
+static Classe *dono_var_classe(const char *nome) {
+    if (classe_atual < 0) {
+        fprintf(stderr, "erro na linha %d: variável de classe %s fora de uma classe\n", yylineno, nome);
+        exit(1);
+    }
+    const char *n = nome + 2;
+    Classe *c = &classes[classe_atual];
+    for (int i = 0; c && i < MAX_CLASSES; i++) {
+        if (lista_tem(c->vars, c->n_vars, n)) return c;
+        c = c->base ? achar_classe(c->base) : NULL;
+    }
+    c = &classes[classe_atual];
+    lista_add(&c->vars, &c->n_vars, n);
+    return c;
+}
+
+/* @@total -> Conta._total */
+char *gerar_var_classe(const char *nome) {
+    return formatar("%s._%s", dono_var_classe(nome)->nome, nome + 2);
+}
+
+/* @@total = 0 no corpo da classe -> static _total = 0; Se a variável é de uma
+ * superclasse, o valor vai para a dela, num bloco static. */
+char *gerar_var_classe_membro(const char *nome, const char *expr) {
+    Classe *dono = dono_var_classe(nome);
+    if (dono == &classes[classe_atual])
+        return formatar("static _%s = %s;\n", nome + 2, expr);
+    return formatar("static {\n  %s._%s = %s;\n}\n", dono->nome, nome + 2, expr);
+}
 
 %}
 
@@ -2514,6 +2590,7 @@ char *gerar_var_classe(void) { return NULL; }
 %type <str> constante_com_escopo                                             /* issue 19 */
 %type <str> chamada_super                                                    /* issue 16 */
 %type <str> heranca nome_metodo   /* issue 14 */
+%type <str> variavel              /* issue 23 */
 %type <trecho> corpo_lambda   /* issue 12 */
 %type <trecho> instrucao modificador condicional senao senao_final retorno
 %type <trecho> tratamento lancamento resgates garantia alternativa
@@ -2701,6 +2778,7 @@ primario  : NUMERO_INTEIRO
           | lambda             /* issue 12 */
           | VAR_INSTANCIA      /* issue 13: @x */
               { $$ = gerar_var_instancia($1); free($1); }
+          | variavel           /* issue 23: $x e @@x */
           | SELF               /* issue 13: self é this */
               { $$ = strdup("this"); }
           /* issue 12: yield, yield() e yield(x, y). Com argumentos sem parênteses
@@ -2753,6 +2831,8 @@ valor      : expressao
 alvo       : IDENTIFICADOR
            | CONSTANTE
            | VAR_INSTANCIA   /* issue 13: @x = ..., @x += ... (gerar_atribuicao vê o @) */
+           | VAR_GLOBAL      /* issue 23: $x = ... (gerar_atribuicao vê o $ e o @@) */
+           | VAR_CLASSE      /* issue 23: @@x = ..., @@x += ... */
            ;
 
 /* ---- Issue 5: Tipos e valores ----
@@ -3279,6 +3359,8 @@ corpo_classe : /* vazio */
 membro_classe : metodo_classe
               | CONSTANTE IGUAL expressao
                   { $$ = gerar_constante_classe($1, $3); free($1); free($3); }
+              | VAR_CLASSE IGUAL expressao   /* issue 23: @@total = 0 */
+                  { $$ = gerar_var_classe_membro($1, $3); free($1); free($3); }
               | IDENTIFICADOR lista_simbolos
                   { $$ = gerar_attr_reader($1, $2); free($1); free($2);
                     if (!$$) YYABORT; }
@@ -3455,7 +3537,14 @@ constante_com_escopo
  * comuns (gerar_chamada_bloco chama gerar_ractor; o value é o do Thread). */
 
 /* ---- Issue 23: Referências e escopos ----
- * regras: variavel */
+ * $x e @@x como valor (e, em alvo, como destino do =). No corpo da classe, @@x = 0
+ * é um membro (membro_classe). */
+
+variavel : VAR_GLOBAL
+             { $$ = gerar_global($1); free($1); }
+         | VAR_CLASSE
+             { $$ = gerar_var_classe($1); free($1); }
+         ;
 
 
 %%

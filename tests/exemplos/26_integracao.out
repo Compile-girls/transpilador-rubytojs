@@ -1,0 +1,16 @@
+Cliente: Ana
+leite (R$ 4.50), vence em 3 dias
+pão (R$ 1.25)
+Produtos criados: 2
+3
+2
+Leite no estoque: 0
+leite: 10% (com desconto)
+pão: 0% (sem desconto)
+["leite", "café"]
+Total: 17.75
+entrada de 3 leite
+entrada de 10 pão
+contagem 3
+contagem 2
+contagem 1
