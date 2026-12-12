@@ -3265,10 +3265,15 @@ char *gerar_var_classe_membro(const char *nome, const char *expr) {
 
 %}
 
-/* A gramática tem 46 conflitos shift/reduce conhecidos. Todos são resolvidos com o
- * padrão do Bison (shift), que é o que o Ruby faz: um "do" ou "{" depois de uma
- * chamada pertence à chamada mais próxima (chamada_encadeada, chamada_funcao e
- * primario), e um "|" depois de "{" abre os parâmetros do bloco (parametros_bloco).
+/* A gramática tem 48 conflitos shift/reduce conhecidos. Todos são resolvidos com o
+ * padrão do Bison (shift), que é o que o Ruby faz, e não mudam o resultado dos testes:
+ *   - 30: depois de "{", o que vem pode ser um par de hash ({ a => 1 }) ou o corpo de
+ *     um bloco ({ puts 1 }); é o mesmo conflito repetido para cada token que começa
+ *     uma expressão (parametros_bloco vazio contra o início de um par);
+ *   - 14: um "do" ou "{" depois de uma chamada pertence à chamada mais próxima
+ *     (chamada_encadeada, chamada_funcao e primario);
+ *   - 3: "{" logo depois de "a:", "1.." ou "1..." (par e intervalo sem o valor final);
+ *   - 1: "def f a = 5" (valor padrão do parâmetro contra o "def f(x) = expr").
  * Com %expect o Bison só avisa se o número mudar: então um conflito novo aparece. */
 %expect 48
 
