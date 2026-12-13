@@ -73,34 +73,50 @@ Object.assign(globalThis, require('../src/ruby_runtime.js'));
 Execute os comandos a partir da pasta raiz do projeto (`transpilador-rubytojs`):
 
 ```bash
-bash tests/run_exemplos.sh    # compila e testa os 50 exemplos criados durante o desenvolvimento
-bash tests/run_origem.sh      # compila e executa os 18 exemplos originais da disciplina
-node tests/runtime_smoke.js   # executa os testes do runtime
+bash tests/run_exemplos.sh          # compila e testa os 50 exemplos de desenvolvimento
+bash tests/run_origem.sh            # compila e executa os 18 exemplos originais da disciplina
+bash tests/run_origem.sh --comparar # compara as saídas Ruby e JavaScript dos 18 exemplos
+node tests/runtime_smoke.js         # executa os testes do runtime
 ```
 
-Os 50 exemplos de `tests/exemplos/` foram desenvolvidos para testar diferentes funcionalidades e casos do transpilador. O `run_exemplos.sh` transpila cada arquivo Ruby, executa o JavaScript no Node.js e compara a saída com o `.out` correspondente. Se o Ruby estiver instalado, também compara com a execução original.
+Os 50 exemplos de `tests/exemplos/` foram desenvolvidos para testar diferentes funcionalidades e casos do transpilador. O `run_exemplos.sh` transpila cada arquivo Ruby, executa o JavaScript gerado no Node.js e compara sua saída com o arquivo `.out` correspondente. Quando o Ruby está instalado, também tenta comparar a saída do programa original com a saída gerada. Essa comparação depende de o ambiente Ruby conseguir executar cada exemplo.
 
-Os 18 arquivos de `tests/origem/` são os exemplos fornecidos e desenvolvidos anteriormente para a disciplina, utilizados para verificar o funcionamento do transpilador com esses programas. O `run_origem.sh` transpila e executa os arquivos no Node.js. Por padrão, utiliza entradas predefinidas para os exemplos que solicitam dados. Para responder diretamente pelo terminal, use:
+Os 18 arquivos de `tests/origem/` correspondem aos exemplos originais da disciplina, utilizados para verificar o funcionamento do transpilador com esses programas. O `run_origem.sh` transpila e executa os arquivos no Node.js, utilizando as entradas predefinidas de `tests/entradas/origem/` quando disponíveis. Para responder diretamente pelo terminal, use:
 
 ```bash
 bash tests/run_origem.sh --interativo
 ```
 
-Para executar apenas um exemplo, informe seu nome após `--arquivo`:
+Para executar apenas um exemplo, informe seu nome após `--arquivo`, sem a extensão `.rb`:
 
 ```bash
 bash tests/run_origem.sh --arquivo condicionais
 ```
 
-O executor dos exemplos originais verifica se os programas foram transpilados e executados sem erros, mas não compara automaticamente suas saídas com as do Ruby original.
+A opção `--comparar` executa o programa Ruby original e o JavaScript gerado com a mesma entrada, verifica se ambos terminam sem erro e compara suas saídas padrão. Também pode ser combinada com `--arquivo` para comparar somente um exemplo:
 
-Alguns testes dos exemplos numerados dependem da versão do Ruby:
+```bash
+bash tests/run_origem.sh --comparar --arquivo condicionais
+```
 
-- `13_arrays_hashes` usa `{ a:, b: }`, que exige Ruby 3.1 ou superior.
-- `23_async` exige a gem `async`.
-- `24_ractors` usa `Ractor#value`, disponível em versões mais recentes do Ruby.
+### Dependências específicas dos exemplos Ruby
 
-Se o repositório estiver com quebra de linha CRLF (checkout no Windows), o `run_exemplos.sh` pode não funcionar. Para executá-lo em uma cópia temporária convertida para LF:
+Alguns exemplos dependem de recursos que não estão disponíveis em todas as versões do Ruby ou de bibliotecas externas:
+
+- `13_arrays_hashes` utiliza a sintaxe abreviada de rótulos de hash (`{ a:, b: }`), que exige Ruby 3.1 ou superior.
+- `23_async` utiliza a gem `async`, que pode ser instalada com `gem install async`.
+- `24_ractors` utiliza `Ractor#value`, disponível a partir do Ruby 3.5.
+- O exemplo original `programacao_assincrona_e_ractors` também utiliza a gem `async` e `Ractor#value`. Para executá-lo integralmente no Ruby, é necessário instalar a gem e utilizar Ruby 3.5 ou superior.
+
+O Ruby é opcional para compilar e executar o JavaScript gerado. Essas dependências são necessárias somente quando se deseja executar os programas Ruby originais para comparação. A versão Ruby 4.0.10 foi utilizada especificamente na rodada de comparação que validou o exemplo original com Ractors, não sendo um requisito geral do projeto.
+
+Os testes gerais registrados no projeto utilizaram Ruby 3.0.2 e Ruby 3.3.6 como versões de referência para os exemplos compatíveis com esses ambientes. Na rodada de comparação dos 18 exemplos originais, realizada em 12 de dezembro de 2026, foram obtidas 18 saídas equivalentes, sem diferenças e sem casos não comparáveis, utilizando Ruby 4.0.10 e Node.js 26.14.0.
+
+### Observação sobre quebras de linha
+
+Se o repositório estiver com quebra de linha CRLF (checkout no Windows), o `run_exemplos.sh` pode não funcionar. Nesse caso, execute os testes em uma cópia com finais de linha LF ou utilize um ambiente Linux, como o WSL.
+
+Para executar o script em uma cópia temporária convertida para LF, utilize:
 
 ```bash
 T=$(mktemp -d) && cp -r src tests "$T/" && find "$T" -type f \( -name '*.rb' -o -name '*.out' -o -name '*.in' -o -name '*.sh' -o -name '*.y' -o -name '*.l' -o -name '*.js' \) -exec sed -i 's/\r$//' {} + && bash "$T/tests/run_exemplos.sh"; rm -rf "$T"
